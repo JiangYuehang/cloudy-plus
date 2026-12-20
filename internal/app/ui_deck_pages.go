@@ -122,7 +122,11 @@ func (a *app) deckHas(pg deckPage) bool {
 	case deckFM, deckRadar:
 		return a.profile != nil
 	case deckWeek:
-		return a.profile != nil && len(a.week.songs) > 0
+		if a.profile == nil {
+			return false
+		}
+		r, _ := a.deckWeekReport(time.Now())
+		return len(r.songs) > 0
 	}
 	return false
 }
@@ -144,8 +148,8 @@ func (a *app) deckCover(pg deckPage) string {
 		pl := a.radar.lists[radars[0].id]
 		return pl.Cover()
 	case deckWeek:
-		if len(a.week.songs) > 0 {
-			return a.week.songs[0].Track.Album.PicURL
+		if r, _ := a.deckWeekReport(time.Now()); len(r.songs) > 0 {
+			return r.songs[0].Track.Album.PicURL
 		}
 	}
 	return ""
@@ -157,7 +161,7 @@ func (a *app) deckTint(pg deckPage) ui.Color {
 	if url := a.deckCover(pg); url != "" {
 		art = a.art.get(netease.Sized(url, 600), true)
 	}
-	_, rich, _ := dailyColors(art)
+	_, rich, _ := deckColors(art, a.pageTone())
 	return rich
 }
 
@@ -189,13 +193,13 @@ func (a *app) deckSheet(c *ui.Context, pg deckPage, back bool, cover string, ope
 	card := ui.ButtonBase(c.Key(deckID(pg))).Height(dailyHeight).Radius(dailyRadius).FocusRing(false).Label(deckName(pg)).TextColor(white)
 	hovered := card.Hovered() && !back
 	a.deckGrip(card, pg)
-	deep, rich, glow := dailyColors(art)
+	deep, rich, glow := deckColors(art, a.pageTone())
 	fade := ui.Animation{Duration: 600 * time.Millisecond}
 	deep, rich, glow = card.AnimateColor("deep", deep, fade), card.AnimateColor("rich", rich, fade), card.AnimateColor("glow", glow, fade)
 	card.Background(deep)
 	lift := card.AnimateTo("lift", b2f(hovered), ui.Snappy)
 	if a.deckFlat(pg) {
-		card.Shadow(0, 14+8*lift, 34+12*lift, -14, a.pal.cardShade)
+		a.deckCardShadow(card, lift)
 	}
 	sweep := float32(0)
 	if hovered && !still {
@@ -371,24 +375,35 @@ func (a *app) radarSheet(c *ui.Context, back bool) {
 // that opens what the calendar holds.
 func (a *app) deckTabs(c *ui.Context, pages []deckPage) {
 	d := &a.deck
+	// All of them, the one that edits too, beside the front page, which is
+	// all of the calendar at rest: shorter, as many as there are need.
+	tall := min(deckTabH, (dailyHeight-2*deckTabTop-deckEditH)/float32(max(len(pages), 1))-deckTabGap)
 	ui.Column(c.Key("tabs")).Absolute().Top(deckTabTop).Right(0).Width(deckTabW + dailyRadius).Gap(deckTabGap).Children(func() {
 		for _, pg := range pages {
 			front := pg == d.front && !d.flipping || d.targeting && pg == d.target
-			tab := ui.ButtonBase(c.Key(pg)).Height(deckTabH).Width(deckTabW + dailyRadius).FocusRing(false).Label("翻到" + deckName(pg))
+			tab := ui.ButtonBase(c.Key(pg)).Height(tall).Width(deckTabW + dailyRadius).FocusRing(false).Label("翻到" + deckName(pg))
 			hovered := tab.Hovered()
 			out := tab.AnimateTo("out", b2f(front)*4+b2f(hovered)*3, ui.Snappy)
 			lit := tab.AnimateTo("lit", 0.55+0.45*b2f(front || hovered), ui.Animation{Duration: 160 * time.Millisecond})
 			tint := tab.AnimateColor("tint", a.deckTint(pg), ui.Animation{Duration: 600 * time.Millisecond})
+			// The front page's, and one under the pointer, in the page's
+			// colors; the rest plain, as the one that edits.
+			k := clamp01((lit - 0.55) / 0.45)
 			tab.Children(func() {
 				ui.Column(c).Absolute().Top(0).Bottom(0).Right(4-out).Width(deckTabW+dailyRadius-4).Radius(8).
-					Background(tint.Mix(ui.RGB(0, 0, 0), 0.35*(1-lit))).Shadow(0, 4, 10, -4, ui.RGBA(0, 0, 0, 0.3)).
-					Padding(0, 0, 0, dailyRadius).AlignItems(ui.Center).Justify(ui.Center).TextColor(white.Alpha(0.5 + 0.5*lit)).Children(func() {
+					Background(a.pal.faint.Alpha(0.6).Mix(tint, k)).Shadow(0, 4, 10, -4, ui.RGBA(0, 0, 0, 0.3*k)).
+					Padding(0, 0, 0, dailyRadius).AlignItems(ui.Center).Justify(ui.Center).TextColor(a.pal.muted.Mix(white, k)).Children(func() {
 					// Characters one over the other; Latin letters stay side by side.
 					if short := deckShort(pg); short == "FM" {
 						ui.Text(c, short).FontSize(10).FontWeight(800).SingleLine()
 					} else {
+						// A half of the bookmark each, the character centered in
+						// it: the line a font's metrics ask for is taller than a
+						// half of the shortest bookmark, and would run out of it.
 						for _, ch := range short {
-							ui.Text(c, string(ch)).FontSize(10.5).FontWeight(700).LineHeight(1.1)
+							ui.Box(c).Height((tall - 2) / 2).Center().Children(func() {
+								ui.Text(c, string(ch)).FontSize(10.5).FontWeight(700).LineHeight(1)
+							})
 						}
 					}
 				})
@@ -398,7 +413,7 @@ func (a *app) deckTabs(c *ui.Context, pages []deckPage) {
 				a.deckLearned()
 			}
 		}
-		edit := ui.ButtonBase(c.Key("deck-edit")).Height(26).Width(deckTabW + dailyRadius).FocusRing(false).Label("编辑台历")
+		edit := ui.ButtonBase(c.Key("deck-edit")).Height(deckEditH).Width(deckTabW + dailyRadius).FocusRing(false).Label("编辑台历")
 		hovered := edit.Hovered()
 		out := edit.AnimateTo("out", b2f(hovered || d.editing)*3, ui.Snappy)
 		edit.Children(func() {
@@ -408,8 +423,14 @@ func (a *app) deckTabs(c *ui.Context, pages []deckPage) {
 			})
 		})
 		if edit.Clicked() {
-			d.editing = !d.editing
+			switch {
+			case d.editing:
+				d.editing = false
+			case !a.growJustShut("deck-edit"):
+				d.editing = true
+			}
 		}
+		a.deckEditPane(c, edit)
 	})
 }
 
@@ -448,7 +469,19 @@ type deckSort struct {
 const (
 	deckRowH   = 50
 	deckRowGap = 6
+	// deckCaptionH is the room of 可添加 over the pages taken out.
+	deckCaptionH = 30
+	// deckSwapRide is how long a page taken out or added back rides over
+	// the rows, lifted, on its way.
+	deckSwapRide = 420 * time.Millisecond
 )
+
+// deckSwap is the page last taken out of the calendar or added back, and
+// when, in the drawer of what it holds.
+type deckSwap struct {
+	pg deckPage
+	at time.Time
+}
 
 // deckManager is what the calendar holds: the pages it keeps, in their
 // order, each dragged by its row to a new place, the others making room,
@@ -494,9 +527,65 @@ func (a *app) deckManager(c *ui.Context, ink paneInk) {
 		return i
 	}
 	glide := ui.Animation{Spring: ui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.15}}
+	if a.motion != motionFull {
+		// Lite or off, the rows are where they go at once.
+		glide = ui.Animation{Duration: time.Millisecond}
+	}
+	// Where the rows of the pages taken out begin: under the kept, and the
+	// caption over them.
+	keptH := float32(len(kept))*step - deckRowGap
+	outTop := keptH + deckRowGap + deckCaptionH
+	// A page is one row wherever it is: taken out, it glides down among
+	// those that may be added, the rows under it closing up; added, it
+	// glides back up after the last kept. What it offers fades in.
+	swapIn := func(el ui.Element) { a.enterAfterPaint(el, ui.Pose{Fade: 1}, motionFade) }
+	lifted := ui.Hex("#ffffff")
+	if a.pal.dark {
+		lifted = ui.Hex("#323238")
+	}
+	// The page on its way from one list to the other rides over the rows it
+	// passes, lifted as a dragged one is, until it lands.
+	swap := &a.deckSwap
+	moving := func(pg deckPage) bool {
+		return swap.pg == pg && c.Now().Sub(swap.at) < deckSwapRide && a.motion == motionFull
+	}
+	ride := func(r ui.Element, pg deckPage) {
+		// Lifted at once, so that what it passes never shows through it,
+		// and set down slowly as it lands.
+		var k float32
+		if moving(pg) {
+			k = r.Jump("lift", 1)
+			c.After(deckSwapRide - c.Now().Sub(swap.at))
+		} else {
+			k = r.AnimateTo("lift", 0, motionFade)
+		}
+		r.Background(ink.hover.Mix(lifted, k))
+		if k > 0.01 {
+			r.Shadow(0, 10, 24, -8, ui.RGBA(0, 0, 0, 0.3*k))
+		}
+	}
+	outRow := func(j int, pg deckPage) {
+		r := ui.Row(c.Key(pg)).Absolute().Top(0).Left(0).Right(0).Height(deckRowH).Gap(10).Padding(6, 8, 6, 8).Radius(14).
+			AlignItems(ui.Center)
+		ride(r, pg)
+		r.AnimatePose(ui.Pose{Y: outTop + float32(j)*step}, glide)
+		r.Children(func() {
+			swapIn(ui.Box(c.Key("plus")).Size(14, 20).Shrink(0).Center().Children(func() {
+				ui.Icon(c, iconPlus).Size(12, 12).TextColor(ink.faint)
+			}))
+			words(pg)
+			add := settingButton(c.Key("add"), ink, "添加", iconPlus, false, false).Label("添加 " + deckName(pg))
+			swapIn(add)
+			if add.Clicked() {
+				*swap = deckSwap{pg: pg, at: c.Now()}
+				a.deckAdd(pg)
+			}
+		})
+	}
 	row := func(i int, pg deckPage) {
 		r := ui.Row(c.Key(pg)).Absolute().Top(0).Left(0).Right(0).Height(deckRowH).Gap(10).Padding(6, 8, 6, 8).Radius(14).
-			Background(ink.hover).AlignItems(ui.Center).Label("拖动排序 " + deckName(pg)).Cursor(ui.CursorGrab)
+			AlignItems(ui.Center).Label("拖动排序 " + deckName(pg)).Cursor(ui.CursorGrab)
+		ride(r, pg)
 		dragged := s.dragging && s.pg == pg
 		if _, dy, ok := r.Dragged(); ok {
 			if !s.dragging || s.pg != pg {
@@ -517,10 +606,6 @@ func (a *app) deckManager(c *ui.Context, ink paneInk) {
 		if dragged {
 			lo, hi := -float32(i)*step-6, float32(len(kept)-1-i)*step+6
 			pose = ui.Pose{Y: float32(i)*step + max(lo, min(hi, s.dy)), Scale: 1.02}
-			lifted := ui.Hex("#ffffff")
-			if a.pal.dark {
-				lifted = ui.Hex("#323238")
-			}
 			r.Cursor(ui.CursorGrabbing).Shadow(0, 10, 24, -8, ui.RGBA(0, 0, 0, 0.35)).Background(lifted)
 			r.AnimatePose(pose, ui.Animation{Spring: ui.SpringOptions{Duration: 70 * time.Millisecond}})
 		} else {
@@ -528,7 +613,9 @@ func (a *app) deckManager(c *ui.Context, ink paneInk) {
 		}
 		r.Children(func() {
 			// The grip: two columns of dots.
-			ui.Box(c).Size(14, 20).Shrink(0).Draw(func(p *ui.Painter, b ui.Rect) {
+			grip := ui.Box(c.Key("grip")).Size(14, 20).Shrink(0)
+			swapIn(grip)
+			grip.Draw(func(p *ui.Painter, b ui.Rect) {
 				for x := range 2 {
 					for y := range 3 {
 						p.Fill(ui.Rect{X: b.X + 3 + float32(x)*6, Y: b.Y + 3 + float32(y)*6, W: 2.5, H: 2.5}, ink.faint, 1.25)
@@ -536,38 +623,67 @@ func (a *app) deckManager(c *ui.Context, ink paneInk) {
 				}
 			})
 			words(pg)
-			if len(kept) > 1 && iconButton(c.Key("remove"), iconTrash, 16, dangerColor, "删除 "+deckName(pg)).Clicked() {
-				a.deckRemove(pg)
+			if len(kept) > 1 {
+				remove := iconButton(c.Key("remove"), iconTrash, 16, dangerColor, "删除 "+deckName(pg))
+				swapIn(remove)
+				if remove.Clicked() {
+					*swap = deckSwap{pg: pg, at: c.Now()}
+					a.deckRemove(pg)
+				}
 			}
 		})
 	}
+	total := keptH
+	if len(out) > 0 {
+		total = outTop + float32(len(out))*step - deckRowGap
+	}
 	ui.Column(c).Gap(6).Children(func() {
 		caption("已添加 · 拖动调整顺序，从上到下就是台历的页序")
-		ui.Box(c.Key("kept")).Height(float32(len(kept))*step - deckRowGap).Children(func() {
-			// The dragged row last, over the others.
+		// One box for both lists, its height easing as a page goes from
+		// one to the other, and the pane's with it.
+		box := ui.Box(c.Key("rows"))
+		box.Height(box.AnimateTo("height", total, glide)).Children(func() {
+			more := ui.Text(c.Key("more"), "可添加").FontSize(12).FontWeight(600).TextColor(ink.muted).
+				Absolute().Top(0).Left(4).PassThrough()
+			// 可添加 comes once the page taken out has landed under it, and
+			// goes at once as the last is added back.
+			fade := motionFade
+			if len(out) > 0 {
+				fade.Delay = deckSwapRide / 2
+			} else {
+				fade = motionLeave
+			}
+			if a.motion == motionOff {
+				fade = ui.Animation{Duration: time.Millisecond}
+			}
+			more.AnimatePose(ui.Pose{Y: keptH + deckRowGap + 10}, glide)
+			more.Opacity(more.AnimateTo("shown", b2f(len(out) > 0), fade))
+			// The page on its way over the others, and the dragged row
+			// over all.
+			var last func()
+			for j, pg := range out {
+				if moving(pg) {
+					last = func() { outRow(j, pg) }
+					continue
+				}
+				outRow(j, pg)
+			}
 			for i, pg := range kept {
-				if !(s.dragging && s.pg == pg) {
+				switch {
+				case s.dragging && s.pg == pg:
+				case moving(pg):
+					last = func() { row(i, pg) }
+				default:
 					row(i, pg)
 				}
+			}
+			if last != nil {
+				last()
 			}
 			if from >= 0 {
 				row(from, s.pg)
 			}
 		})
-		if len(out) > 0 {
-			caption("可添加")
-			for _, pg := range out {
-				ui.Row(c.Key(pg)).Height(deckRowH).Gap(10).Padding(6, 8, 6, 8).Radius(14).Background(ink.hover).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(14, 20).Shrink(0).Center().Children(func() {
-						ui.Icon(c, iconPlus).Size(12, 12).TextColor(ink.faint)
-					})
-					words(pg)
-					if settingButton(c.Key("add"), ink, "添加", iconPlus, false, false).Label("添加 " + deckName(pg)).Clicked() {
-						a.deckAdd(pg)
-					}
-				})
-			}
-		}
 	})
 }
 
@@ -599,44 +715,69 @@ func (a *app) deckSummary() string {
 // it holds, whose button opens a drawer under it to change that.
 func (a *app) deckSettings(k *settingsKit) {
 	c := k.c
-	k.group("首页台历", func() {
+	k.group("首页", func() {
 		open := a.deckDrawer
-		k.row("台历内容", a.deckSummary(), func() {
-			label := "管理"
-			if open {
-				label = "收起"
-			}
-			if k.disclosure("deck-manage", label+"台历内容", open).Clicked() {
-				a.deckDrawer = !open
-			}
-		})
-		if k.probe {
-			return
+		label := "管理"
+		if open {
+			label = "收起"
 		}
-		drawer(c, "deck-drawer", open, func() {
-			ui.Box(c).Padding(0, 20, 16, 20).Children(func() { a.deckManager(c, k.ink) })
-		})
+		k.opens("deck-manage", label+"台历内容", "台历内容", a.deckSummary(), open, func() { a.deckDrawer = !open })
+		if !k.probe {
+			drawer(c, "deck-drawer", open, func() {
+				ui.Box(c).Padding(0, 20, 16, 20).Children(func() { a.deckManager(c, k.ink) })
+			})
+		}
+		// The sections under the calendar, in the same group: a group of
+		// one row is not one (#228).
+		a.homeSettings(k)
 	})
 }
 
-// deckEditor is the drawer under the calendar that the bookmark under its
-// bookmarks opens: what the calendar holds, as the settings have it.
-func (a *app) deckEditor(c *ui.Context) {
+// deckEditPane is what the calendar holds, in a pane that grows out of the
+// bookmark under its bookmarks, up and to the left, over the calendar's
+// right side: the bookmarks stay in view beside it, in the order its rows
+// are dragged to. It floats, as the queue does, rather than open a drawer
+// under the calendar that left the page empty to its left.
+func (a *app) deckEditPane(c *ui.Context, from ui.Element) {
+	d := &a.deck
+	k := a.growK(c, "deck-edit", d.editing, growOpen)
+	if !d.editing && k <= growGone {
+		return
+	}
+	r := from.Bounds()
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
 	ink := a.inkOn(false)
-	fill, edge := a.cardColors()
-	drawer(c, "deck-editor", a.deck.editing, func() {
-		ui.Row(c).Justify(ui.End).Padding(14, deckTabW, 4, 0).Children(func() {
-			ui.Column(c).Width(min(560, a.deckInner(c))).Radius(20).Background(fill).Border(0.5, edge).Padding(14, 16, 16, 16).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "编辑台历").FontSize(15).FontWeight(700).TextColor(ink.text)
-					ui.Box(c).Grow(1)
-					if settingButton(c.Key("done"), ink, "完成", nil, false, false).Clicked() {
-						a.deck.editing = false
+	const w = 400
+	h := a.growKeep("deck-edit").h
+	if h <= 0 {
+		h = 400
+	}
+	top, _ := a.insets(c)
+	// Its right edge a little inside the calendar's, left of the bookmarks
+	// that stand out past it; its foot on the bookmark's, or lower where
+	// the window is short.
+	right := r.X + dailyRadius - 12
+	full := ui.Rect{X: right - w, Y: max(top+8, r.Y+r.H-h), W: w}
+	ui.Overlay(c, func() {
+		spec := growSpec{key: "deck-edit", k: k, open: d.editing, from: r, fromRadius: 8, full: full, guess: h, radius: 20}
+		shape, _ := a.growPane(c, spec, func(panel ui.Element) {
+			panel.Padding(10, 8, 12, 8).TextColor(ink.text).Label("编辑台历")
+			panel.Children(func() {
+				ui.Row(c).PaddingX(10).Height(30).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "编辑台历").FontSize(15).FontWeight(700).Grow(1)
+					if iconButton(c.Key("deck-edit-close"), iconX, 12, ink.muted, "关闭").Size(26, 26).Clicked() {
+						d.editing = false
 					}
 				})
-				a.deckManager(c, ink)
+				ui.Box(c).PaddingX(8).Children(func() { a.deckManager(c, ink) })
 			})
 		})
+		if d.editing && (shape.PressedOutside() || shape.OverlayShortcut(0, ui.KeyEscape)) {
+			d.editing = false
+			a.growShut("deck-edit")
+		}
 	})
 }
 
@@ -672,7 +813,7 @@ func (a *app) fmModeRow(c *ui.Context) {
 				case b.Hovered():
 					fill = white.Alpha(0.14)
 				}
-				b.Background(b.AnimateColor("bg", fill, ui.Animation{Duration: 140 * time.Millisecond}))
+				b.Background(b.AnimateColor("bg", fill, motionHover))
 				ink := white.Alpha(0.85)
 				if on {
 					ink = ui.Hex("#1d1d1f")

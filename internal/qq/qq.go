@@ -1,14 +1,13 @@
-// Package qq searches QQ Music and resolves a song's stream and lyrics
-// through the open API the music site the listener asked for uses.
-//
-// The player decodes FLAC and MP3 only, so a song resolves to its
-// lossless stream where QQ Music serves one: its other streams are AAC
-// in an MP4, which the player cannot play.
+// Package qq reads QQ Music's own web endpoints: the ones y.qq.com calls,
+// which ask for no signature. A song's metadata and lyrics come from
+// there, and its stream is asked for as it plays, as the address the site
+// gives is signed and expires.
 package qq
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,18 +18,41 @@ import (
 	"time"
 )
 
-const apiBase = "https://tang.api.s01s.cn/music_open_api.php"
+const (
+	// webHost serves the search, and the pages of songs, singers and
+	// albums that the site's own scripts call.
+	webHost = "https://c.y.qq.com"
+	// fcgiHost serves the named modules the site asks with musicu.
+	fcgiHost = "https://u.y.qq.com"
+	// photoHost serves the covers and the singers' pictures.
+	photoHost = "https://y.gtimg.cn/music/photo_new"
+	// userAgent is the browser those endpoints answer to.
+	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
-// client fetches the API's answers. Its timeout bounds one request, not
-// the search, which resolves a page of songs at once.
-var client = &http.Client{Timeout: 15 * time.Second}
+// client fetches their answers. Its timeout bounds one request, not a
+// search, which asks about a page of songs at once.
+var client = &http.Client{Timeout: 20 * time.Second}
 
-// resolved keeps the songs resolved already, by MID: the API answers so
-// many requests a search before it asks to wait, and a song resolved once
-// needs no other.
-var resolved sync.Map // MID -> Song
+// ErrNoSource is a song that no source has a stream of: the site serves
+// it to an account that owns it, or not at all.
+var ErrNoSource = errors.New("qq: no source for this song")
 
-// Song is a song QQ Music has, with the stream and lyrics resolved.
+// resolved keeps what a song resolved to, by MID, and when: its address is
+// signed, so it is asked for again once it has had time to expire.
+var resolved sync.Map // MID -> resolvedSong
+
+// resolvedFor is how long a resolved song is trusted before it is asked
+// for again.
+const resolvedFor = 30 * time.Minute
+
+type resolvedSong struct {
+	song Song
+	at   time.Time
+}
+
+// Song is a song QQ Music has, with what it is about, and where it plays
+// once that is known.
 type Song struct {
 	MID      string
 	Title    string
@@ -38,13 +60,68 @@ type Song struct {
 	Album    string
 	Cover    string
 	Duration time.Duration
-	URL      string // the stream, "" where it could not be resolved
-	Type     string // flac or mp3
-	Size     int64  // bytes
+	URL      string // where it plays, "" while no source serves it
+	Type     string // flac or mp3, the formats the player decodes
+	Size     int64  // bytes, 0 while unknown
 	LRC      string
 }
 
-// flex reads a string the API writes as one, or as a number.
+// Stream is where a song plays from.
+type Stream struct {
+	URL  string
+	Type string
+	Size int64
+}
+
+// source finds where a song plays, given what is known of it.
+type source func(ctx context.Context, s Song) (Stream, error)
+
+// sources resolve a song, in the order they are asked. QQ Music serves
+// what the listener's own account owns; the mirrors of it serve the rest,
+// while any is left answering.
+var sources = []source{fromQQ}
+
+// get fetches one of QQ Music's endpoints, as the site does.
+func get(ctx context.Context, u string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Referer", "https://y.qq.com/")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("qq: %s", res.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	// An answer that is words rather than JSON says why, usually that the
+	// site wants the listener to wait a while.
+	if t := strings.TrimSpace(string(b)); t != "" && t[0] != '[' && t[0] != '{' {
+		return nil, fmt.Errorf("qq: %s", t)
+	}
+	return b, nil
+}
+
+// musicu calls one of the named modules the site calls, whose data names
+// the module, its method and its parameters.
+func musicu(ctx context.Context, data any) ([]byte, error) {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{"format": {"json"}, "data": {string(b)}}
+	return get(ctx, fcgiHost+"/cgi-bin/musicu.fcg?"+q.Encode())
+}
+
+// flex reads a string the endpoints write as one, or as a number.
 type flex string
 
 func (f *flex) UnmarshalJSON(b []byte) error {
@@ -65,249 +142,188 @@ func (f *flex) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-type searchItem struct {
-	Title  flex `json:"song_title"`
-	MID    flex `json:"song_mid"`
-	Singer flex `json:"singer_name"`
+// searchSong is a song as a search lists it.
+type searchSong struct {
+	MID      string `json:"songmid"`
+	Name     string `json:"songname"`
+	AlbumMID string `json:"albummid"`
+	Album    string `json:"albumname"`
+	Interval int    `json:"interval"`
+	Singer   []struct {
+		Name string `json:"name"`
+	} `json:"singer"`
 }
 
-type detailItem struct {
-	Title    flex `json:"song_title"`
-	MID      flex `json:"song_mid"`
-	Album    flex `json:"album_title"`
-	Singer   flex `json:"singer_name"`
-	Cover    flex `json:"album_pic"`
-	Duration flex `json:"duration"`
-	LRC      flex `json:"song_lyric"`
-
-	URLSQ   flex `json:"song_play_url_sq"`
-	URLPQ   flex `json:"song_play_url_pq"`
-	URLStd  flex `json:"song_play_url_standard"`
-	SizeSQ  flex `json:"song_size_sq_str"`
-	SizePQ  flex `json:"song_size_pq_str"`
-	SizeStd flex `json:"song_size_standard_str"`
-}
-
-// get fetches u and returns its body.
-func get(ctx context.Context, u string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("qq: %s", res.Status)
-	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	// The API answers a search too many with words, not JSON.
-	if t := strings.TrimSpace(string(b)); t != "" && t[0] != '[' && t[0] != '{' {
-		return nil, fmt.Errorf("qq: %s", t)
-	}
-	return b, nil
-}
-
-// list reads the songs an answer lists, whether as an array, or under
-// data, as an array or one object.
-func list(b []byte) ([]json.RawMessage, error) {
-	var raw json.RawMessage
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return nil, err
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err == nil {
-		return arr, nil
-	}
-	var wrap struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &wrap); err != nil {
-		return nil, err
-	}
-	if len(wrap.Data) == 0 {
-		return []json.RawMessage{raw}, nil
-	}
-	if err := json.Unmarshal(wrap.Data, &arr); err == nil {
-		return arr, nil
-	}
-	return []json.RawMessage{wrap.Data}, nil
-}
-
-// Search finds up to limit songs of kw, each with its stream and lyrics
-// resolved, the ones that resolve first kept in order. Songs that do not
-// resolve are left out.
-func Search(ctx context.Context, kw string, limit int) ([]Song, error) {
-	if strings.TrimSpace(kw) == "" {
-		return nil, nil
-	}
-	unique, err := searchList(ctx, kw, limit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Song, len(unique))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for i, it := range unique {
-		wg.Add(1)
-		go func(i int, it searchItem) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			s, err := Resolve(ctx, kw, string(it.MID))
-			if err != nil || s.URL == "" {
-				return
-			}
-			if s.Title == "" {
-				s.Title = string(it.Title)
-			}
-			if s.Singer == "" {
-				s.Singer = string(it.Singer)
-			}
-			if s.MID == "" {
-				s.MID = string(it.MID)
-			}
-			out[i] = s
-		}(i, it)
-	}
-	wg.Wait()
-	songs := make([]Song, 0, len(out))
-	for _, s := range out {
-		if s.URL != "" {
-			songs = append(songs, s)
+func (s searchSong) song() Song {
+	names := make([]string, 0, len(s.Singer))
+	for _, a := range s.Singer {
+		if a.Name != "" {
+			names = append(names, a.Name)
 		}
 	}
-	return songs, nil
+	return Song{
+		MID:      s.MID,
+		Title:    strings.TrimSpace(s.Name),
+		Singer:   strings.Join(names, "/"),
+		Album:    strings.TrimSpace(s.Album),
+		Cover:    albumURL(s.AlbumMID),
+		Duration: time.Duration(s.Interval) * time.Second,
+	}
 }
 
-// Resolve finds the song of mid, among the ones kw searches, with the
-// stream and lyrics of the best quality QQ Music serves it in.
-func Resolve(ctx context.Context, kw, mid string) (Song, error) {
-	if v, ok := resolved.Load(mid); ok {
-		return v.(Song), nil
+// Search finds up to limit songs of kw, in the order QQ Music ranks them.
+// Only what they are about comes back: where one plays is asked for when
+// it is played.
+func Search(ctx context.Context, kw string, limit int) ([]Song, error) {
+	kw = strings.TrimSpace(kw)
+	if kw == "" {
+		return nil, nil
 	}
-	u := fmt.Sprintf("%s?msg=%s&type=json&mid=%s", apiBase, url.QueryEscape(kw), url.QueryEscape(mid))
-	b, err := get(ctx, u)
+	if limit <= 0 {
+		limit = 10
+	}
+	q := url.Values{"p": {"1"}, "n": {strconv.Itoa(limit)}, "w": {kw}, "format": {"json"}, "new_json": {"0"}}
+	b, err := get(ctx, webHost+"/soso/fcgi-bin/client_search_cp?"+q.Encode())
 	if err != nil {
-		return Song{}, err
+		return nil, err
 	}
-	raws, err := list(b)
-	if err != nil || len(raws) == 0 {
-		return Song{}, fmt.Errorf("qq: no song for %s", mid)
+	var res struct {
+		Code int `json:"code"`
+		Data struct {
+			Song struct {
+				List []searchSong `json:"list"`
+			} `json:"song"`
+		} `json:"data"`
 	}
-	var d detailItem
-	if err := json.Unmarshal(raws[0], &d); err != nil {
-		return Song{}, err
+	if err := json.Unmarshal(b, &res); err != nil {
+		return nil, err
 	}
-	s := Song{
-		MID:    string(d.MID),
-		Title:  string(d.Title),
-		Singer: string(d.Singer),
-		Album:  string(d.Album),
-		Cover:  string(d.Cover),
-		LRC:    string(d.LRC),
+	if res.Code != 0 {
+		return nil, fmt.Errorf("qq: search code %d", res.Code)
 	}
-	if s.MID == "" {
-		s.MID = mid
+	out := make([]Song, 0, len(res.Data.Song.List))
+	for _, it := range res.Data.Song.List {
+		if it.MID == "" {
+			continue
+		}
+		out = append(out, it.song())
 	}
-	if s.Duration, err = parseDuration(string(d.Duration)); err != nil {
-		s.Duration = 0
-	}
-	// The lossless streams are the ones the player decodes.
-	if u := string(d.URLSQ); u != "" {
-		s.URL, s.Size = u, parseSize(string(d.SizeSQ))
-	} else if u := string(d.URLPQ); u != "" {
-		s.URL, s.Size = u, parseSize(string(d.SizePQ))
-	}
-	if s.URL == "" {
-		// Only an AAC stream is served: the player cannot play it.
-		return Song{}, fmt.Errorf("qq: no playable stream for %s", mid)
-	}
-	s.Type = typeOf(s.URL)
-	if s.Type == "" {
-		return Song{}, fmt.Errorf("qq: unknown format for %s", mid)
-	}
-	resolved.Store(mid, s)
-	return s, nil
+	return out, nil
 }
 
-// typeOf reads the format of a stream's URL, "" if the player cannot
-// decode it.
-func typeOf(u string) string {
-	at := strings.IndexByte(u, '?')
-	if at >= 0 {
-		u = u[:at]
+// Lyrics returns a song's lyrics, or "" where the site has none.
+func Lyrics(ctx context.Context, mid string) string {
+	b, err := get(ctx, webHost+"/lyric/fcgi-bin/fcg_query_lyric_new.fcg?"+
+		url.Values{"songmid": {mid}, "format": {"json"}, "nobase64": {"1"}}.Encode())
+	if err != nil {
+		return ""
 	}
-	u = strings.ToLower(u)
+	var res struct {
+		Lyric string `json:"lyric"`
+	}
+	if json.Unmarshal(b, &res) != nil {
+		return ""
+	}
+	return res.Lyric
+}
+
+// Resolve finds where a song plays, and its lyrics, asking the sources in
+// turn. It returns ErrNoSource where none serves it.
+func Resolve(ctx context.Context, s Song) (Song, error) {
+	if s.MID == "" {
+		return s, fmt.Errorf("qq: no song")
+	}
+	if v, ok := resolved.Load(s.MID); ok {
+		if r := v.(resolvedSong); time.Since(r.at) < resolvedFor {
+			found := r.song
+			if s.Title != "" {
+				found.Title = s.Title
+			}
+			return found, nil
+		}
+		resolved.Delete(s.MID)
+	}
+	s.LRC = Lyrics(ctx, s.MID)
+	last := ErrNoSource
+	for _, from := range sources {
+		st, err := from(ctx, s)
+		if err == nil && st.URL != "" {
+			s.URL, s.Type, s.Size = st.URL, st.Type, st.Size
+			resolved.Store(s.MID, resolvedSong{song: s, at: time.Now()})
+			return s, nil
+		}
+		if err != nil {
+			last = err
+		}
+	}
+	return s, last
+}
+
+// fromQQ asks QQ Music's own endpoint for the song's address. It serves
+// what the listener's account owns: a song the site sells answers with no
+// address at all.
+func fromQQ(ctx context.Context, s Song) (Stream, error) {
+	data := map[string]any{
+		"req_0": map[string]any{
+			"module": "vkey.GetVkeyServer",
+			"method": "CgiGetVkey",
+			"param": map[string]any{
+				"guid":      "1000412345678",
+				"songmid":   []string{s.MID},
+				"songtype":  []int{0},
+				"uin":       "0",
+				"loginflag": 1,
+				"platform":  "20",
+			},
+		},
+		"comm": map[string]any{"uin": "0", "format": "json", "ct": 24, "cv": 0},
+	}
+	b, err := musicu(ctx, data)
+	if err != nil {
+		return Stream{}, err
+	}
+	var res struct {
+		Req struct {
+			Code int `json:"code"`
+			Data struct {
+				MIDURL []struct {
+					Purl     string `json:"purl"`
+					Filename string `json:"filename"`
+				} `json:"midurlinfo"`
+				SIP []string `json:"sip"`
+			} `json:"data"`
+		} `json:"req_0"`
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		return Stream{}, err
+	}
+	if res.Req.Code != 0 {
+		return Stream{}, fmt.Errorf("qq: vkey code %d", res.Req.Code)
+	}
+	d := res.Req.Data
+	if len(d.MIDURL) == 0 || d.MIDURL[0].Purl == "" || len(d.SIP) == 0 {
+		return Stream{}, ErrNoSource
+	}
+	typ := typeOf(d.MIDURL[0].Filename)
+	if typ == "" {
+		// The site served it as AAC in an MP4, which the player decodes
+		// not: no address is better than one that fails to play.
+		return Stream{}, ErrNoSource
+	}
+	return Stream{URL: d.SIP[0] + d.MIDURL[0].Purl, Type: typ}, nil
+}
+
+// typeOf reads the format of a stream's file name, "" if the player
+// cannot decode it.
+func typeOf(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
 	switch {
-	case strings.HasSuffix(u, ".flac"):
+	case strings.HasSuffix(name, ".flac"):
 		return "flac"
-	case strings.HasSuffix(u, ".mp3"):
+	case strings.HasSuffix(name, ".mp3"):
 		return "mp3"
 	}
 	return ""
-}
-
-// parseSize reads the byte count the API writes as a string.
-func parseSize(s string) int64 {
-	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil {
-		return 0
-	}
-	return n
-}
-
-// parseDuration reads "00:04:59", or "04:59", as a duration.
-func parseDuration(s string) (time.Duration, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("qq: no duration")
-	}
-	parts := strings.Split(s, ":")
-	var total int64
-	for _, p := range parts {
-		n, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		total = total*60 + n
-	}
-	return time.Duration(total) * time.Second, nil
-}
-
-// searchList asks the API for the songs of kw, each once, in the order it
-// lists them.
-func searchList(ctx context.Context, kw string, limit int) ([]searchItem, error) {
-	u := fmt.Sprintf("%s?msg=%s&type=json", apiBase, url.QueryEscape(kw))
-	b, err := get(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-	raws, err := list(b)
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]bool, len(raws))
-	unique := make([]searchItem, 0, len(raws))
-	for _, r := range raws {
-		var it searchItem
-		if json.Unmarshal(r, &it) != nil || it.MID == "" || seen[string(it.MID)] {
-			continue
-		}
-		seen[string(it.MID)] = true
-		unique = append(unique, it)
-		if limit > 0 && len(unique) >= limit {
-			break
-		}
-	}
-	return unique, nil
 }
 
 // Find resolves the song QQ Music has of name by artist, which plays where
@@ -317,22 +333,27 @@ func Find(ctx context.Context, name, artist string) (Song, error) {
 	if name == "" {
 		return Song{}, fmt.Errorf("qq: no song")
 	}
-	items, err := searchList(ctx, strings.TrimSpace(name+" "+artist), 10)
+	items, err := Search(ctx, strings.TrimSpace(name+" "+artist), 10)
 	if err != nil {
 		return Song{}, err
 	}
+	last := ErrNoSource
 	for _, it := range items {
-		if !sameName(string(it.Title), name) {
+		if !sameName(it.Title, name) {
 			continue
 		}
-		if artist != "" && !strings.Contains(plainName(string(it.Singer)), plainName(artist)) {
+		if artist != "" && !strings.Contains(plainName(it.Singer), plainName(artist)) {
 			continue
 		}
-		if s, err := Resolve(ctx, strings.TrimSpace(name+" "+artist), string(it.MID)); err == nil && s.URL != "" {
-			return s, nil
+		full, err := Resolve(ctx, it)
+		if err == nil && full.URL != "" {
+			return full, nil
+		}
+		if err != nil {
+			last = err
 		}
 	}
-	return Song{}, fmt.Errorf("qq: no playable match for %s", name)
+	return Song{}, last
 }
 
 // sameName reports whether QQ's title names the song asked for.

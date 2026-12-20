@@ -47,9 +47,29 @@ func (a *app) boot() {
 	}()
 }
 
+// nextLogin ends the login so far: what was asked for it comes to nothing,
+// and what it still sends stops.
+func (a *app) nextLogin() {
+	a.accountGen++
+	if a.loginDone != nil {
+		close(a.loginDone)
+		a.loginDone = nil
+	}
+}
+
+// loginEnds is closed once another login takes the place of this one.
+func (a *app) loginEnds() <-chan struct{} {
+	if a.loginDone == nil {
+		a.loginDone = make(chan struct{})
+	}
+	return a.loginDone
+}
+
 // signedIn shows what is personal to prof, or to nobody.
 func (a *app) signedIn(prof *netease.Profile) {
-	a.accountGen++
+	a.nextLogin()
+	a.privKnown = nil
+	a.resetPrivateMessages()
 	for _, e := range a.likeEdits {
 		if e.timer != nil {
 			e.timer.Stop()
@@ -59,13 +79,17 @@ func (a *app) signedIn(prof *netease.Profile) {
 	a.trackLayout = trackRowLayout{}
 	a.cancelRadioStart()
 	a.profile = prof
+	a.togetherSignedIn(prof)
+	a.mineSidebar = mineSidebar{}
+	a.loadMemberships(prof)
 	// Playback picks up where it was left, once the session that lets
 	// the listener play their songs is back.
 	a.restoreSession()
 	a.restoreDownloadQueue()
 	a.uploadsFor(prof)
-	a.mine, a.saved, a.recPlaylists, a.liked = nil, nil, nil, nil
+	a.mine, a.saved, a.recPlaylists, a.daily, a.liked = nil, nil, nil, nil, nil
 	a.likeEdits, a.redCounts, a.playlistAt = nil, nil, nil
+	a.orderEdits = nil
 	a.likeRevision++
 	a.likeBatches = 0
 	a.librarySync = librarySync{}
@@ -92,6 +116,7 @@ func (a *app) signedIn(prof *netease.Profile) {
 }
 
 func (a *app) openLogin() {
+	a.closePrivateMessages()
 	a.login = loginState{open: true, gen: a.login.gen + 1}
 	gen := a.login.gen
 	go func() {
@@ -177,8 +202,9 @@ func (a *app) closeLoginSoon(gen int) {
 
 func (a *app) signOut() {
 	a.login.gen++
+	// First, so that what signedIn(nil) loads is nobody's.
+	netease.Logout()
 	a.signedIn(nil)
-	go netease.Logout()
 }
 
 // askSignOut asks before signing out: next to the listener's own page in the
@@ -191,7 +217,7 @@ func (a *app) askSignOut() {
 // signOutDialog asks whether to sign out.
 func (a *app) signOutDialog(c *ui.Context) {
 	a.dialog(c, "sign-out", 0.35, &a.signingOut, func(panel ui.Element) {
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		ink := a.inkOn(false)
 		panel.Width(400).TextColor(ink.text)
 		name := ""
@@ -216,7 +242,7 @@ func (a *app) loginDialog(c *ui.Context) {
 	p := a.pal
 	l := &a.login
 	a.dialog(c, "login", 0.35, &l.open, func(panel ui.Element) {
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		panel.Width(340).Padding(28, 28, 26, 28).Gap(6).AlignItems(ui.Center)
 		if l.cookie && !l.finished {
 			a.cookieLogin(c, panel)
@@ -262,7 +288,7 @@ func (a *app) loginDialog(c *ui.Context) {
 						ui.Text(c, l.scanner).FontSize(14).FontWeight(600).TextColor(ui.Hex("#1d1d1f"))
 					}
 				case l.status == netease.QRExpired || l.err != "":
-					if pillButton(c.Key("refresh"), iconRepeat, "刷新二维码", p.accent, p.onAccent).Clicked() {
+					if pillButton(c.Key("refresh"), iconRefresh, "刷新二维码", p.accent, p.onAccent).Clicked() {
 						a.openLogin()
 					}
 				}
@@ -292,7 +318,7 @@ func (a *app) cookieLogin(c *ui.Context, panel ui.Element) {
 	if l.cookieErr != "" {
 		ui.Text(c, l.cookieErr).FontSize(12).TextColor(dangerColor).LineHeight(1.4).Margin(4, 0, 0, 0)
 	}
-	ui.Text(c, "Cookie 等同于账号密码，不要发给任何人。 Cloudy 只把它存在本机的系统凭据里").
+	ui.Text(c, "Cookie 等同于账号密码，不要发给任何人。Spotify Cloudy 只把它存在本机的系统凭据里").
 		FontSize(11.5).TextColor(p.faint).LineHeight(1.45).Margin(8, 0, 0, 0)
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(16, 0, 0, 0).Children(func() {
 		if textLink(c.Key("to-qr"), "返回扫码登录", p.muted).Clicked() {
@@ -388,10 +414,10 @@ func (a *app) profileName() string {
 func (a *app) accountRow(c *ui.Context) {
 	p := a.pal
 	b := ui.ButtonBase(c.Key("account")).Height(40).PaddingX(8).Gap(10).Radius(8).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false)
-	if b.Hovered() || a.accountOpen && a.profile != nil {
-		b.Background(p.hover)
-	}
 	if a.profile == nil {
+		if b.Hovered() {
+			b.Background(p.hover)
+		}
 		a.accountOpen = false
 		b.Label("登录").Children(func() {
 			ui.Box(c).Size(26, 26).Radius(13).Background(p.press).Center().Children(func() {
@@ -405,48 +431,60 @@ func (a *app) accountRow(c *ui.Context) {
 		return
 	}
 	prof := a.profile
-	b.Label(prof.Nickname).Expanded(a.accountOpen).Children(func() {
-		a.avatar(c, prof.AvatarURL, 26, p.press)
-		ui.Text(c, prof.Nickname).FontSize(13).FontWeight(600).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-		ui.Icon(c, iconUpDown).Size(13, 13).TextColor(p.faint)
-	})
+	k := a.accountMenuK(b)
+	// While the menu shows, it has taken the row in as its last row, drawn
+	// over it: the row itself keeps no hover under the glass.
+	if b.Hovered() && k <= accountGone {
+		b.Background(p.hover)
+	}
+	b.Label(prof.Nickname).Expanded(a.accountOpen).Children(func() { a.accountRowContent(c, prof) })
 	if b.Clicked() {
 		a.accountOpen = !a.accountOpen
 	}
-	a.accountMenu(c, b)
+	a.accountMenu(c, b, k)
 }
 
-// accountMenu drops up from the account row, as wide as it, in the colors
-// of the volume popover: the listener's own page and the settings, then
-// signing out.
-func (a *app) accountMenu(c *ui.Context, row ui.Element) {
+// accountRowContent is what the account row shows: the listener's avatar
+// and name, and that it opens a menu.
+func (a *app) accountRowContent(c *ui.Context, prof *netease.Profile) {
+	p := a.pal
+	a.avatar(c, prof.AvatarURL, 26, p.press)
+	ui.Text(c, prof.Nickname).FontSize(13).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+	if len(a.vip) > 0 {
+		memberTag(c, a.vip[0], true)
+	}
+	ui.Box(c).Grow(1)
+	ui.Icon(c, iconUpDown).Size(13, 13).TextColor(p.faint)
+}
+
+// accountItems are the rows of the account menu: the listener's own page,
+// their messages and the settings, then signing out. Only an open menu
+// takes clicks, not one going away.
+func (a *app) accountItems(c *ui.Context, open bool) {
 	pop := popoverColors(a.pal.dark)
-	ui.PopoverBase(c.Key("account-menu"), row, &a.accountOpen, func(panel ui.Element) {
-		a.pane(panel, 20, false)
-		panel.AttachTo(row, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 6, 0).Padding(6).Gap(1).
-			Role(ui.RoleMenu).FocusGroup(ui.Vertical).Label("账户").TransformOrigin(0.5, 1).
-			Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
-		if w := row.Bounds().W; w > 0 {
-			panel.Width(w)
-		}
-		shortcut := "Ctrl+,"
-		if runtime.GOOS == "darwin" {
-			shortcut = "⌘,"
-		}
-		if a.menuItem(c, iconUser, "我的主页", "").AutoFocus().Clicked() {
-			a.accountOpen = false
-			a.open(route{page: pageUser, id: a.profile.UserID})
-		}
-		if a.menuItem(c, iconSettings, "设置…", shortcut).Clicked() {
-			a.accountOpen = false
-			a.openSettings()
-		}
-		ui.Box(c).Height(0.5).Margin(4, 8).Background(pop.edge)
-		if a.menuItem(c, iconSignOut, "退出登录…", "").Clicked() {
-			a.accountOpen = false
-			a.askSignOut()
-		}
-	})
+	shortcut := "Ctrl+,"
+	if runtime.GOOS == "darwin" {
+		shortcut = "⌘,"
+	}
+	if a.menuItem(c, iconUser, "我的主页", "").AutoFocus().Clicked() && open {
+		a.accountOpen = false
+		a.open(route{page: pageUser, id: a.profile.UserID})
+	}
+	if row := a.menuItem(c, iconComment, "私信", ""); row.Clicked() && open {
+		a.growFrom("private-messages", row, 14)
+		a.openPrivateMessages(nil)
+	}
+	if row := a.menuItem(c, iconSettings, "设置…", shortcut); row.Clicked() && open {
+		a.growFrom("settings", row, 14)
+		a.accountOpen = false
+		a.openSettings()
+	}
+	ui.Box(c.Key("account-line")).Height(0.5).Margin(4, 8).Background(pop.edge)
+	if row := a.menuItem(c, iconSignOut, "退出登录…", ""); row.Clicked() && open {
+		a.growFrom("sign-out", row, 14)
+		a.accountOpen = false
+		a.askSignOut()
+	}
 }
 
 // menuItem is an item of a dropdown: an icon, its label, and the shortcut
@@ -473,6 +511,9 @@ func (a *app) menuItem(c *ui.Context, icon *ui.SVG, label, shortcut string) ui.E
 // and a menu to rename them, or else with a menu to unsave them.
 func (a *app) myPlaylists(c *ui.Context, title string, lists []netease.Playlist, mine bool, collapsed *bool) {
 	if len(lists) == 0 {
+		if mine {
+			a.mineSidebar.drag = 0
+		}
 		return
 	}
 	p := a.pal
@@ -482,6 +523,7 @@ func (a *app) myPlaylists(c *ui.Context, title string, lists []netease.Playlist,
 		if b.Clicked() {
 			*collapsed = !*collapsed
 		}
+		a.contextMenu(b, false, func() [][]menuAction { return a.sideMenu(title) }, nil)
 		b.Expanded(!*collapsed)
 		if b.Hovered() {
 			b.Background(p.hover)
@@ -498,20 +540,24 @@ func (a *app) myPlaylists(c *ui.Context, title string, lists []netease.Playlist,
 			a.newPlaylist(nil)
 		}
 	})
-	if !*collapsed {
-		rows := ui.Column(c.Key(title + "-rows")).Gap(4)
+	if *collapsed {
+		if mine {
+			a.mineSidebar.drag = 0
+		}
+	} else {
+		rows := ui.Column(c.Key(title + "-rows")).Gap(sidePlaylistGap)
 		if a.motion > motionOff {
 			rows.Transition(ui.ElementTransition{Animation: &motionPane, Enter: &ui.Motion{Collapse: true}, Exit: &ui.Motion{Collapse: true}})
 		}
 		rows.Children(func() {
+			if mine {
+				a.minePlaylistRows(c, rows, lists)
+				return
+			}
 			shown := a.sideShown(len(lists))
-			a.playlistRows(c, lists[:shown], mine)
+			a.playlistRows(c, lists[:shown], false)
 			if shown < len(lists) {
-				kind := mineSaved
-				if mine {
-					kind = mineMade
-				}
-				a.sideMore(c, len(lists), kind)
+				a.sideMore(c, len(lists), mineSaved)
 			}
 		})
 	}
@@ -519,34 +565,55 @@ func (a *app) myPlaylists(c *ui.Context, title string, lists []netease.Playlist,
 
 // playlistRows lists playlists in the sidebar.
 func (a *app) playlistRows(c *ui.Context, lists []netease.Playlist, mine bool) {
-	p := a.pal
 	for i := range lists {
-		pl := &lists[i]
-		selected := a.route.page == pagePlaylist && a.route.id == pl.ID && !a.nowPlaying
-		d := a.side()
-		b := ui.ButtonBase(c.Key(pl.ID)).Height(d.row).Radius(8).FocusRing(false).Label(pl.Name)
-		if b.Hovered() && !selected {
-			b.Background(p.hover)
-		}
-		a.navRowContent(c, b, selected, 8, func() {
-			a.cover(c, pl.Cover(), 96, d.cover, d.coverRadius)
-			label := ui.Text(c, pl.Name).FontSize(d.text).TextColor(p.text).SingleLine().Shrink(1).MinWidth(0)
-			if selected {
-				label.FontWeight(600)
-			}
-		})
-		switch {
-		case mine && pl.SpecialType != 5:
-			a.contextMenu(b, false, func() [][]menuAction { return a.playlistMenu(pl) }, nil)
-		case !mine:
-			a.contextMenu(b, false, func() [][]menuAction {
-				return [][]menuAction{{{label: "取消收藏", do: func() { a.toggleSaved(*pl) }}}}
-			}, nil)
-		}
-		if b.Clicked() {
-			a.open(route{page: pagePlaylist, id: pl.ID})
-		}
+		a.playlistRow(c, &lists[i], mine, false)
 	}
+}
+
+func (a *app) playlistRow(c *ui.Context, pl *netease.Playlist, mine, sortable bool) {
+	if !sortable {
+		a.playlistButton(c, pl, mine, false)
+		return
+	}
+	ui.Box(c.Key(pl.ID)).Height(a.side().row).Children(func() {
+		a.minePlaylistGrip(c, pl, a.playlistButton(c, pl, mine, true))
+	})
+}
+
+// playlistButton is a playlist's row in the sidebar, room kept at its end
+// for the grip of one that can be dragged (sortable).
+func (a *app) playlistButton(c *ui.Context, pl *netease.Playlist, mine, sortable bool) ui.Element {
+	p := a.pal
+	selected := a.route.page == pagePlaylist && a.route.id == pl.ID && !a.nowPlaying
+	d := a.side()
+	b := ui.ButtonBase(c.Key(pl.ID)).Height(d.row).Radius(8).FocusRing(false).Label(pl.Name)
+	bg := ui.Transparent
+	if (b.Hovered() || a.menuHeld(b)) && !selected {
+		bg = p.hover
+	}
+	b.Background(b.AnimateColor("bg", bg, motionHover))
+	a.navRowContent(c, b, selected, 8, func() {
+		a.cover(c, pl.Cover(), 96, d.cover, d.coverRadius)
+		label := ui.Text(c, pl.Name).FontSize(d.text).TextColor(p.text).SingleLine().Shrink(1).MinWidth(0)
+		if selected {
+			label.FontWeight(600)
+		}
+		if sortable {
+			label.Margin(0, 12, 0, 0)
+		}
+	})
+	switch {
+	case mine && pl.SpecialType != 5:
+		a.contextMenu(b, false, func() [][]menuAction { return a.playlistMenu(pl) }, a.playlistDetailsHead(pl))
+	case !mine:
+		a.contextMenu(b, false, func() [][]menuAction {
+			return [][]menuAction{{{label: "取消收藏", icon: iconX, do: func() { a.toggleSaved(*pl) }}, a.shareAction(pl)}}
+		}, a.playlistDetailsHead(pl))
+	}
+	if b.Clicked() {
+		a.open(route{page: pagePlaylist, id: pl.ID})
+	}
+	return b
 }
 
 // bootRetries is how long, and how often, the session in the keychain is

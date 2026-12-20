@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/egoist/mygo/ui"
 
@@ -63,12 +62,12 @@ func (a *app) deleteDownload() {
 		d.open = false
 		return
 	}
-	removeDownloadFiles(d.path)
-	if err := os.Remove(d.path); err != nil && !os.IsNotExist(err) {
+	if err := removeDownload(d.path); err != nil {
 		a.toast = "无法删除本地文件，请先切歌后再试"
 		a.redraw()
 		return
 	}
+	a.dropEmptyDownloadDirs(d.path)
 	keep := a.dl.items[:0]
 	for _, it := range a.dl.items {
 		if it.Track.ID != d.track.ID && downloadPathKey(it.Path) != downloadPathKey(d.path) {
@@ -98,11 +97,11 @@ func (a *app) deleteDownloadItems(items []download.Item) {
 			failed++
 			continue
 		}
-		removeDownloadFiles(it.Path)
-		if err := os.Remove(it.Path); err != nil && !os.IsNotExist(err) {
+		if err := removeDownload(it.Path); err != nil {
 			failed++
 			continue
 		}
+		a.dropEmptyDownloadDirs(it.Path)
 		removed[downloadPathKey(it.Path)] = true
 	}
 	keep := a.dl.items[:0]
@@ -128,13 +127,10 @@ func (a *app) deleteDownloadItems(items []download.Item) {
 
 func (a *app) downloadDeleteDialog(c *ui.Context) {
 	d := &a.dl.deletion
-	if !d.open {
-		return
-	}
 	a.dialog(c, "download-delete", 0.35, &d.open, func(panel ui.Element) {
 		ink := a.inkOn(false)
 		panel.Width(400).TextColor(ink.text)
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		panel.Children(func() {
 			body := fmt.Sprintf("确定删除“%s”的本地文件吗？删除后需要重新下载。", d.track.Name)
 			if len(d.items) > 0 {

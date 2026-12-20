@@ -56,14 +56,15 @@ type feedbackState struct {
 	sentAt  time.Time
 	note    string
 	failed  bool
+	open    bool      // it is open under its row in the settings
+	copied  time.Time // when the QQ group's number was copied
 }
 
 // feedbackCard is the message, what it is sent with, and the button to send it.
 func (a *app) feedbackCard(c *ui.Context, ink paneInk) {
 	f := &a.feedback
-	ui.Column(c).Padding(16, 20).Gap(12).AlignItems(ui.Stretch).Children(func() {
-		ui.Text(c, feedbackIntro()).FontSize(12).TextColor(ink.muted).LineHeight(1.4)
-		ui.TextArea(c.Key("feedback-text"), &f.text).Placeholder("写下你想说的…").Label("反馈内容").Height(110).FontSize(13.5)
+	ui.Column(c).Padding(0, 16, 14, 16).Gap(10).AlignItems(ui.Stretch).Children(func() {
+		ui.TextArea(c.Key("feedback-text"), &f.text).Placeholder(feedbackIntro()).Label("反馈内容").Height(110).FontSize(13.5)
 		if len(f.images) > 0 {
 			gone := -1
 			ui.Row(c).Gap(8).Children(func() {
@@ -83,11 +84,22 @@ func (a *app) feedbackCard(c *ui.Context, ink paneInk) {
 			}
 		}
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			// Pictures go with the mail, and only with it: without it, they
+			// are added on GitHub or in the messages.
+			if feedbackMailOpen {
+				if settingButton(c.Key("feedback-add"), ink, "添加图片", iconPlus, f.sending || len(f.images) >= feedbackImages, false).Clicked() {
+					a.pickFeedbackImages()
+				}
+			}
 			note := ink.muted
 			if f.failed {
 				note = a.pal.accent
 			}
-			ui.Text(c, f.note).FontSize(12).TextColor(note).Grow(1).Shrink(1).MinWidth(0).MaxLines(2).LineHeight(1.35)
+			said := f.note
+			if said == "" && feedbackBilibiliUID != 0 {
+				said = "会带上软件和系统版本"
+			}
+			ui.Text(c, said).FontSize(12).TextColor(note).Grow(1).Shrink(1).MinWidth(0).MaxLines(2).LineHeight(1.35)
 			label := "发送"
 			if f.sending {
 				label = "后台发送中…"
@@ -99,8 +111,17 @@ func (a *app) feedbackCard(c *ui.Context, ink paneInk) {
 				}
 				return
 			}
-			if ui.PrimaryButton(c.Key("feedback-bilibili"), "发到 B 站私信").Disabled(empty).Clicked() {
+			// Mail goes through a form some networks cannot reach, and is
+			// off: the author's Bilibili messages, and the issues on GitHub
+			// last, on the right, the way.
+			if feedbackMailOpen && settingButton(c.Key("feedback-send"), ink, "用邮件发送", nil, f.sending || empty, false).Clicked() {
+				a.sendFeedback()
+			}
+			if settingAction(c.Key("feedback-bilibili"), ink, a.pal.accent, "发到 B 站私信", nil, empty, false).Clicked() {
 				a.feedbackToBilibili()
+			}
+			if primaryButton(c.Key("feedback-issue"), "去 GitHub 反馈", iconExternal, a.pal, false).Clicked() {
+				a.feedbackToIssue()
 			}
 		})
 	})
@@ -226,7 +247,7 @@ func postFeedback(text, version string, images []string) error {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	fields := [][2]string{
-		{"_subject", "Cloudy 反馈"},
+		{"_subject", "Spotify Cloudy 反馈"},
 		{"_template", "table"},
 		{"_captcha", "false"},
 		{"反馈内容", text},

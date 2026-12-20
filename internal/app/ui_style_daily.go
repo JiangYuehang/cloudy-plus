@@ -100,18 +100,20 @@ func (a *app) recommendedGrid(c *ui.Context) {
 	cols := a.columns(c, 168)
 	// 私人雷达 shows in the radars' section, under this one.
 	recs := slices.DeleteFunc(slices.Clone(a.recPlaylists), func(pl netease.Playlist) bool { return isRadar(pl.ID) })
-	recs = recs[:min(len(recs), cols*2)]
-	ui.Grid(c).Columns(cols).GapX(20).GapY(28).Children(func() {
-		for i := range recs {
-			a.playlistCard(c.Key(recs[i].ID), &recs[i])
+	// Two rows of them, and all NetEase picked unfolded: 20 a day, the
+	// radars among them.
+	open := a.recOpen
+	ui.Row(c.Key("daily-head")).AlignItems(ui.Center).Gap(10).Margin(34, 0, 14, 0).Children(func() {
+		ui.Text(c, "今日为你推荐").FontSize(19).FontWeight(700).LetterSpacing(-0.3)
+		ui.Box(c).Grow(1)
+		if len(recs) > cols*2 && a.foldButton(c, open, len(recs)) {
+			a.recOpen = !open
 		}
 	})
-}
-
-// gridCell is how wide a card is in a grid of cols on the page.
-func (a *app) gridCell(c *ui.Context, cols int) float32 {
-	w, _ := c.Size()
-	return (w - a.sideWidth(w) - 2*pagePad - float32(cols-1)*20) / float32(cols)
+	grid := func(c *ui.Context) ui.Element { return ui.Grid(c).Columns(cols).GapX(20).GapY(28) }
+	a.foldGrid(c, "daily", open, len(recs), cols*2, 28, grid, func(c *ui.Context, i int) {
+		a.playlistCard(c.Key(recs[i].ID), &recs[i])
+	})
 }
 
 // The style page's measures, beside the daily card's.
@@ -138,13 +140,13 @@ func (a *app) styleCard(c *ui.Context, back bool) {
 	card := ui.ButtonBase(c.Key("style")).Height(dailyHeight).Radius(dailyRadius).FocusRing(false).Label("风格推荐").TextColor(white)
 	hovered := card.Hovered() && !back
 	a.deckGrip(card, deckStyle)
-	deep, rich, glow := dailyColors(art)
+	deep, rich, glow := deckColors(art, a.pageTone())
 	fade := ui.Animation{Duration: 600 * time.Millisecond}
 	deep, rich, glow = card.AnimateColor("deep", deep, fade), card.AnimateColor("rich", rich, fade), card.AnimateColor("glow", glow, fade)
 	card.Background(deep)
 	lift := card.AnimateTo("lift", b2f(hovered), ui.Snappy)
 	if a.deckFlat(deckStyle) {
-		card.Shadow(0, 14+8*lift, 34+12*lift, -14, a.pal.cardShade)
+		a.deckCardShadow(card, lift)
 	}
 	sweep := float32(0)
 	if hovered && !still {
@@ -268,14 +270,14 @@ func drawStyleBackdrop(p *ui.Painter, r ui.Rect, blurred *ui.Bitmap, deep, rich,
 			{Color: rich, At: 0}, {Color: deep, At: 0.8},
 		}}, 0)
 		if blurred != nil {
-			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: white.Alpha(0.24)})
+			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: white.Alpha(0.1)})
 		}
 		p.FillGradient(r, ui.LinearGradient{Angle: angle, Stops: []ui.GradientStop{
 			{Color: deep.Alpha(0), At: 0.25}, {Color: deep.Alpha(0.8), At: 1},
 		}}, 0)
 		if glows {
 			g := 50 + 20*lit
-			p.Shadow(ui.Rect{X: cx - g, Y: cy - g, W: 2 * g, H: 2 * g}, g, 0, 0, 120+40*lit, 30, glow.Alpha(0.22+0.18*lit))
+			p.Shadow(ui.Rect{X: cx - g, Y: cy - g, W: 2 * g, H: 2 * g}, g, 0, 0, 120+40*lit, 30, glow.Alpha(0.3+0.18*lit))
 		}
 		// Light from above, as the pointer comes.
 		p.Shadow(ui.Rect{X: r.X + r.W*0.3, Y: r.Y - 80, W: r.W * 0.4, H: 40}, 20, 0, 0, 120, 0, white.Alpha(0.1*lit))
@@ -321,8 +323,10 @@ func (a *app) stylePage(c *ui.Context) {
 					sh.text(c, 13, 1.3).Width(240)
 					return
 				}
-				ui.Text(c, fmt.Sprintf("%d 首 · 按你选的风格挑选，每天更新", len(songs))).FontSize(13).TextColor(p.muted)
-				ui.Row(c).Gap(10).Margin(8, 0, 0, 0).Children(func() {
+				a.loadedIn(ui.Text(c, fmt.Sprintf("%d 首 · 按你选的风格挑选，每天更新", len(songs))).FontSize(13).TextColor(p.muted), 1)
+				buttons := ui.Row(c).Gap(10).Margin(8, 0, 0, 0)
+				a.loadedIn(buttons, 2)
+				buttons.Children(func() {
 					if pillButton(c.Key("play"), iconPlay, "播放全部", p.accent, p.onAccent).Clicked() {
 						a.playList(songs, false)
 					}
@@ -442,7 +446,7 @@ func (a *app) stylePickerDialog(c *ui.Context) {
 	s := &a.style
 	p := a.pal
 	a.dialog(c, "style-picker", 0.35, &s.open, func(panel ui.Element) {
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		ink := a.inkOn(false)
 		panel.Width(560).TextColor(ink.text)
 		dialogHeader(c, ink, "选择风格", "同一类里可以多选，和网易云官方客户端同步", func() { s.open = false })
@@ -472,7 +476,7 @@ func (a *app) stylePickerDialog(c *ui.Context) {
 					case b.Hovered():
 						fg = ink.text
 					}
-					b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+					b.Background(b.AnimateColor("bg", bg, motionHover))
 					b.Children(func() {
 						label := cat.Name
 						if n := a.pickedIn(cat.ID); n > 0 {
@@ -501,7 +505,7 @@ func (a *app) stylePickerDialog(c *ui.Context) {
 						case b.Hovered():
 							bg = ink.hover.Mix(ink.text, 0.08)
 						}
-						b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+						b.Background(b.AnimateColor("bg", bg, motionHover))
 						b.Children(func() {
 							ui.Text(c, t.Name).FontSize(13).FontWeight(600).TextColor(fg).SingleLine()
 						})

@@ -173,7 +173,7 @@ func TestSearchHistoryChoice(t *testing.T) {
 		if err := tt.Click("搜索"); err != nil {
 			t.Fatal(err)
 		}
-		tt.Frame()
+		settle(tt)
 		if keys {
 			tt.Key(0, ui.KeyDown)
 			tt.Key(0, ui.KeyDown)
@@ -188,6 +188,167 @@ func TestSearchHistoryChoice(t *testing.T) {
 		if !slices.Equal(a.settings.SearchHistory, []string{"迷星叫", "春日影"}) {
 			t.Errorf("keys %v: history %q", keys, a.settings.SearchHistory)
 		}
+	}
+}
+
+// Enter on a highlighted song used to close the popup and lose the choice.
+func TestSearchSongSuggestionChoice(t *testing.T) {
+	const query, song = "春日", "春日影"
+	for _, method := range []string{"arrows", "hover", "click", "raw", "closed", "submit-button"} {
+		t.Run(method, func(t *testing.T) {
+			asked := fakeSearch(t)
+			a := newTestApp()
+			a.settings = defaultSettings()
+			tt := ui.NewTester(a.view, 1200, 800)
+			tt.Frame()
+			if err := tt.Click("搜索"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Type(query)
+			tt.Frame()
+			// Finish the debounce without the network; show one suggestion.
+			a.dismissSuggestions()
+			a.suggestions = suggestState{query: query, items: suggestionList(netease.Suggestions{
+				Songs: []netease.Track{{ID: 8, Name: song}},
+			})}
+			settle(tt)
+			want := song
+			switch method {
+			case "arrows":
+				tt.Key(0, ui.KeyDown)
+				tt.Key(0, ui.KeyEnter)
+			case "hover":
+				r, ok := tt.Find("单曲：" + song)
+				if !ok {
+					t.Fatal("song suggestion was not shown")
+				}
+				tt.Move(r.X+r.W/2, r.Y+r.H/2)
+				tt.Key(0, ui.KeyEnter)
+			case "click":
+				if err := tt.Click("单曲：" + song); err != nil {
+					t.Fatal(err)
+				}
+			case "raw":
+				want = query
+				tt.Key(0, ui.KeyEnter)
+			case "closed":
+				want = query
+				tt.Key(0, ui.KeyEscape)
+				tt.Key(0, ui.KeyEnter)
+			case "submit-button":
+				want = query
+				if err := tt.Click("提交搜索"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tt.Frame()
+			if a.route != (route{page: pageSearch, query: want, kind: netease.SearchSongs}) || a.query != want {
+				t.Fatalf("went to %+v with %q in the field, want song search for %q", a.route, a.query, want)
+			}
+			if got := wait(t, asked, "the search"); got != (searchRequest{want, netease.SearchSongs, 0}) {
+				t.Errorf("searched %+v", got)
+			}
+			if len(asked) != 0 || !slices.Equal(a.settings.SearchHistory, []string{want}) {
+				t.Errorf("duplicate search or wrong history: %q", a.settings.SearchHistory)
+			}
+			if _, ok := tt.Find("搜索建议"); ok {
+				t.Error("suggestions stayed open after the search")
+			}
+		})
+	}
+}
+
+// Clicking the magnifier or pressing Enter with blank input does not search.
+func TestSearchIgnoresBlank(t *testing.T) {
+	asked := fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("  ")
+	if err := tt.Click("提交搜索"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.route.page == pageSearch || len(asked) != 0 || len(a.settings.SearchHistory) != 0 {
+		t.Fatalf("blank input navigated to %+v or changed the search history", a.route)
+	}
+}
+
+// A fallback artist can be opened by clicking it or by choosing it with the keyboard.
+func TestSearchArtistSuggestionChoice(t *testing.T) {
+	const query, name, id = "迷星叫", "MyGO!!!!!", 54743836
+	for _, method := range []string{"click", "arrows"} {
+		t.Run(method, func(t *testing.T) {
+			a := newTestApp()
+			a.settings = defaultSettings()
+			a.artists[id] = &artistData{profile: &netease.ArtistProfile{Artist: netease.Artist{ID: id, Name: name}}}
+			tt := ui.NewTester(a.view, 1200, 800)
+			tt.Frame()
+			if err := tt.Click("搜索"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Type(query)
+			tt.Frame()
+			a.suggestions.timer.Stop()
+			a.suggestions.receive(a.suggestions.gen, netease.Suggestions{
+				Artists: []netease.Artist{{ID: id, Name: name}},
+				Songs:   []netease.Track{{ID: 8, Name: query}},
+				Order:   []string{"artists", "songs"},
+			}, nil)
+			settle(tt)
+			if method == "arrows" {
+				tt.Key(0, ui.KeyDown)
+				tt.Key(0, ui.KeyEnter)
+			} else if err := tt.Click("歌手：" + name); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if a.route != (route{page: pageArtist, id: id}) || !slices.Equal(a.settings.SearchHistory, []string{query}) {
+				t.Fatalf("opened %+v, history %q", a.route, a.settings.SearchHistory)
+			}
+		})
+	}
+}
+
+// A response for a dismissed search used to be accepted if the same text was typed again.
+func TestSearchSuggestionStaleResponse(t *testing.T) {
+	const query = "迷星叫"
+	a := newTestApp()
+	a.suggest(query)
+	first := a.suggestions.gen
+	a.dismissSuggestions()
+	a.suggestions.receive(first, netease.Suggestions{Artists: []netease.Artist{{ID: 1}}}, nil)
+	if len(a.suggestions.items) != 0 {
+		t.Fatal("a dismissed search accepted its response")
+	}
+	a.suggest(query)
+	a.suggestions.timer.Stop()
+	current := a.suggestions.gen
+	a.suggestions.receive(current, netease.Suggestions{Artists: []netease.Artist{{ID: 2}}}, nil)
+	a.suggestions.receive(first, netease.Suggestions{Artists: []netease.Artist{{ID: 1}}}, nil)
+	if got := a.suggestions.items; len(got) != 1 || got[0].route.id != 2 {
+		t.Fatalf("the old response replaced the current artist: %+v", got)
+	}
+}
+
+// Tab goes to the search field, not to the magnifier in it first.
+func TestSearchTabOrder(t *testing.T) {
+	fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	tt.Type("春")
+	tt.Frame()
+	a.dismissSuggestions() // its timer, before it asks in the next test
+	if a.query != "春" {
+		t.Fatalf("typed after Tab, the field holds %q", a.query)
 	}
 }
 
@@ -213,7 +374,7 @@ func TestSuggestionOpensPage(t *testing.T) {
 		Albums: []netease.AlbumProfile{{Album: netease.Album{ID: 8, Name: "迷跡波"}, Artists: []netease.Artist{{Name: "MyGO!!!!!"}}}},
 		Order:  []string{"albums"},
 	})
-	tt.Frame()
+	settle(tt)
 	if err := tt.Click("专辑：迷跡波"); err != nil {
 		t.Fatal(err)
 	}
@@ -585,5 +746,60 @@ func TestCatalogFrameBudget(t *testing.T) {
 		if tt.FramePending() {
 			t.Errorf("%s asks for frames while idle", s.name)
 		}
+	}
+}
+
+// A song search puts first the song most of its covers are of, marked
+// 原唱: moved up where the search found it, else added (#484).
+func TestSearchPutsOriginalFirst(t *testing.T) {
+	cover := func(id, of int64) netease.Track {
+		tr := netease.Track{ID: id, Name: fmt.Sprint("翻唱 ", id)}
+		tr.Origin = &struct {
+			ID int64 `json:"songId"`
+		}{of}
+		return tr
+	}
+	ids := func(songs []netease.Track) (out []int64) {
+		for _, tr := range songs {
+			out = append(out, tr.ID)
+		}
+		return out
+	}
+	old := trackDetails
+	t.Cleanup(func() { trackDetails = old })
+	trackDetails = func(ids []int64) ([]netease.Track, error) {
+		return []netease.Track{{ID: ids[0], Name: "晴天"}}, nil
+	}
+
+	// Found, moved up; the covers of another song are fewer.
+	songs, original := originalFirst([]netease.Track{cover(1, 9), cover(2, 8), {ID: 8}, cover(3, 8)})
+	if original != 8 || !slices.Equal(ids(songs), []int64{8, 1, 2, 3}) {
+		t.Errorf("found original %d, songs %v", original, ids(songs))
+	}
+	// Not found, added.
+	songs, original = originalFirst([]netease.Track{cover(1, 186016), {ID: 2}, cover(3, 186016)})
+	if original != 186016 || !slices.Equal(ids(songs), []int64{186016, 1, 2, 3}) {
+		t.Errorf("added original %d, songs %v", original, ids(songs))
+	}
+	// No cover says what it is of: as found.
+	songs, original = originalFirst([]netease.Track{{ID: 1}, {ID: 2}})
+	if original != 0 || !slices.Equal(ids(songs), []int64{1, 2}) {
+		t.Errorf("no original, yet %d, songs %v", original, ids(songs))
+	}
+
+	fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	r := route{page: pageSearch, query: "晴天", kind: netease.SearchSongs}
+	a.searches[r] = &searchData{res: netease.SearchResult{Songs: []netease.Track{{ID: 186016, Name: "晴天"}, cover(1, 186016)}, Total: 2}, page: paged{loaded: true}, original: 186016}
+	a.open(r)
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	at, ok := tt.Find("原唱")
+	if !ok {
+		t.Fatal("the original isn't marked")
+	}
+	if cv, _ := tt.Find("翻唱 1"); cv.Y < at.Y {
+		t.Error("the mark isn't on the first song")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,7 +37,20 @@ type Album struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
 	PicURL string `json:"picUrl"`
+	// Mark is NetEase's flags of the album; markExplicit among them. The
+	// lists of an artist's albums carry it, an album's own page often 0.
+	Mark int64 `json:"mark,omitempty"`
+	// TagArtist is the album artist a file's tags name (TPE2, ALBUMARTIST),
+	// for files only: it keeps an album of songs with guests one (#347).
+	TagArtist string `json:"tagArtist,omitempty"`
 }
+
+// markExplicit is the flag of mark NetEase sets on a song, or an album, of
+// explicit content: the clean version of the same album has it not (#87).
+const markExplicit = 1 << 20
+
+// Explicit reports whether NetEase marks the album explicit.
+func (al *Album) Explicit() bool { return al.Mark&markExplicit != 0 }
 
 type Track struct {
 	ID       int64    `json:"id"`
@@ -45,6 +59,9 @@ type Track struct {
 	Album    Album    `json:"al"`
 	Duration int64    `json:"dt"` // milliseconds
 	Fee      int      `json:"fee"`
+	// Mark is NetEase's flags of the song, a 64-bit number; markExplicit
+	// among them.
+	Mark int64 `json:"mark,omitempty"`
 	// No and Cd are where the track sits in its album: its number, and
 	// the disc's; 0 where unknown.
 	No    Num      `json:"no,omitempty"`
@@ -62,6 +79,10 @@ type Track struct {
 	// LocalPath is where a downloaded or otherwise local song is, rather
 	// than streamed from NetEase: its cover is a file too, in PicURL.
 	LocalPath string `json:"localPath,omitempty"`
+	// Origin is the song this one covers, where NetEase knows it (#484).
+	Origin *struct {
+		ID int64 `json:"songId"`
+	} `json:"originSongSimpleData,omitempty"`
 	// ExtURL is the stream of a song from a source other than NetEase,
 	// as QQ Music's: it plays from ExtURL, in ExtType, ExtSize bytes, and
 	// its lyrics are ExtLRC, a page of LRC.
@@ -69,6 +90,10 @@ type Track struct {
 	ExtType string `json:"extType,omitempty"`
 	ExtSize int64  `json:"extSize,omitempty"`
 	ExtLRC  string `json:"extLrc,omitempty"`
+	// ExtMID is the song's ID where the source names songs by strings, as
+	// QQ Music does: its stream is resolved just before it plays, as the
+	// address the site gives is signed and expires.
+	ExtMID string `json:"extMid,omitempty"`
 }
 
 // Privilege is what NetEase lets the listener signed in, or nobody, do
@@ -94,6 +119,9 @@ func withPrivileges(tracks []Track, privileges []Privilege) {
 		}
 	}
 }
+
+// Explicit reports whether NetEase marks the song explicit (#87).
+func (t *Track) Explicit() bool { return t.Mark&markExplicit != 0 }
 
 // ArtistNames joins the track's artists as the credits read.
 func (t *Track) ArtistNames() string {
@@ -153,7 +181,11 @@ type Playlist struct {
 	SpecialType int     `json:"specialType"` // 5: the listener's liked songs
 	Privacy     int     `json:"privacy"`     // 10: only its creator sees it
 	Subscribed  bool    `json:"subscribed"`  // the listener saved it
-	Creator     struct {
+	// How many saved it, commented on it and shared it, on its page.
+	SubscribedCount int `json:"subscribedCount"`
+	CommentCount    int `json:"commentCount"`
+	ShareCount      int `json:"shareCount"`
+	Creator         struct {
 		UserID   int64  `json:"userId"`
 		Nickname string `json:"nickname"`
 	} `json:"creator"`
@@ -171,7 +203,16 @@ type ChartLine struct {
 	Second string `json:"second"`
 }
 
+// PlaylistCover, if set, gives the cover the listener chose in Cloudy for
+// the playlist with id, or "" for its own.
+var PlaylistCover func(id int64) string
+
 func (p *Playlist) Cover() string {
+	if PlaylistCover != nil {
+		if own := PlaylistCover(p.ID); own != "" {
+			return own
+		}
+	}
 	if p.CoverURL != "" {
 		return p.CoverURL
 	}
@@ -217,18 +258,29 @@ func post(path string, form url.Values, out any) error {
 func do(req *http.Request, out any) error {
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Referer", apiBase+"/")
+	start := time.Now()
 	res, err := httpClient.Do(req)
 	if err != nil {
+		diagReply(req.Method, req.URL.Path, start, nil, nil, err)
 		return err
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
+		diagReply(req.Method, req.URL.Path, start, nil, nil, err)
 		return err
 	}
 	var status apiError
 	if err := json.Unmarshal(body, &status); err != nil {
+		diagReply(req.Method, req.URL.Path, start, res, nil, fmt.Errorf("http %d, not JSON: %q", res.StatusCode, diagPrefix(body)))
 		return fmt.Errorf("netease: %s: %w", req.URL.Path, err)
+	}
+	diagReply(req.Method, req.URL.Path, start, res, &status, nil)
+	for _, c := range res.Cookies() {
+		if c.Name == "MUSIC_U" {
+			diagf("session now %s", diagSession())
+			break
+		}
 	}
 	if status.Code != 200 {
 		msg := status.Message
@@ -266,6 +318,10 @@ func DailySongs() ([]Track, error) {
 	return songs, nil
 }
 
+// songDetails is SongDetails, through a variable so tests can answer
+// without the eapi, which they cannot reach.
+var songDetails = SongDetails
+
 // detailPrivileges gives songs the privileges their details carry for the
 // listener, which are right where other lists have none, or wrong ones.
 func detailPrivileges(songs []Track) {
@@ -273,7 +329,7 @@ func detailPrivileges(songs []Track) {
 	for i := range songs {
 		ids[i] = songs[i].ID
 	}
-	details, _ := SongDetails(ids) // as many as came
+	details, _ := songDetails(ids) // as many as came
 	var privileges []Privilege
 	for _, d := range details {
 		if d.Privilege != nil {
@@ -463,17 +519,21 @@ func ArtistDetail(id int64) (*ArtistProfile, error) {
 }
 
 // ArtistLatestSongs returns up to limit of an artist's songs, the newest
-// first.
-func ArtistLatestSongs(id int64, limit int) ([]Track, error) {
+// first, after the first offset of them, whether more follow, and how many
+// they have in all, 0 when NetEase does not say.
+func ArtistLatestSongs(id int64, limit, offset int) ([]Track, bool, int, error) {
 	var res struct {
 		Songs []struct {
 			ID int64 `json:"id"`
 		} `json:"songs"`
+		More  bool `json:"more"`
+		Total int  `json:"total"`
 	}
-	form := url.Values{"id": {strconv.FormatInt(id, 10)}, "order": {"time"}, "limit": {strconv.Itoa(limit)}, "offset": {"0"}}
+	form := url.Values{"id": {strconv.FormatInt(id, 10)}, "order": {"time"}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
 	if err := post("/api/v1/artist/songs", form, &res); err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
+	more := len(res.Songs) > 0 && (res.More || offset+len(res.Songs) < res.Total)
 	// Some artists' songs come in the old shape (artists, album, duration)
 	// that Track doesn't read: their details have them in the new one, as
 	// the listener's privileges.
@@ -481,7 +541,8 @@ func ArtistLatestSongs(id int64, limit int) ([]Track, error) {
 	for i, s := range res.Songs {
 		ids[i] = s.ID
 	}
-	return SongDetails(ids)
+	songs, err := SongDetails(ids)
+	return songs, more, res.Total, err
 }
 
 var ErrUnavailable = errors.New("this song isn't available to stream")
@@ -531,10 +592,12 @@ type Stream struct {
 }
 
 // Levels are the stream levels, from the lowest.
-var Levels = []string{"standard", "higher", "exhigh", "lossless", "hires"}
+var Levels = []string{"standard", "higher", "exhigh", "lossless", "hires", "jymaster"}
 
 // Lossless reports whether level streams FLAC.
-func Lossless(level string) bool { return level == "lossless" || level == "hires" }
+func Lossless(level string) bool {
+	return level == "lossless" || level == "hires" || level == "jymaster"
+}
 
 // SongURL returns where to stream a track, MP3 or FLAC, at level (one of
 // Levels) or the best below it the listener may play. It goes through
@@ -543,8 +606,43 @@ func SongURL(id int64, level string) (*Stream, error) {
 	return SongURLContext(context.Background(), id, level)
 }
 
+var errUnsupportedFormat = errors.New("unsupported format")
+
+// StreamTypes are the types of audio the player takes from NetEase: MP3,
+// FLAC and the cloud drive's WAV (#54) at any level; AAC, in an M4A or
+// bare, and WMA, which listeners upload to the cloud drive (#88), below
+// lossless only, as a song of the catalog asked for losslessly is better
+// heard as the exhigh MP3 than as the M4A it is sometimes answered with.
+var StreamTypes = []string{"mp3", "flac", "wav", "m4a", "aac", "wma"}
+
+// losslessTypes are those of StreamTypes taken at a lossless level.
+var losslessTypes = []string{"mp3", "flac", "wav"}
+
+// UnsupportedFormatError is a stream of a type the player does not take.
+type UnsupportedFormatError struct {
+	Type string
+}
+
+func (e *UnsupportedFormatError) Error() string { return "unsupported format " + e.Type }
+
+// Is makes it errUnsupportedFormat, which SongURLContext falls back on.
+func (e *UnsupportedFormatError) Is(target error) bool { return target == errUnsupportedFormat }
+
 // SongURLContext stops asking for a stream when the listener changes tracks.
 func SongURLContext(ctx context.Context, id int64, level string) (*Stream, error) {
+	st, err := songURLAt(ctx, id, level)
+	if err == nil {
+		return st, nil
+	}
+	if Lossless(level) && errors.Is(err, errUnsupportedFormat) && ctx.Err() == nil {
+		if fb, fbErr := songURLAt(ctx, id, "exhigh"); fbErr == nil {
+			return fb, nil
+		}
+	}
+	return nil, err
+}
+
+func songURLAt(ctx context.Context, id int64, level string) (*Stream, error) {
 	st, err := eapiSongURL(ctx, id, level)
 	if err == nil {
 		return st, nil
@@ -655,8 +753,8 @@ func streamFromSongURLData(code int, d songURLData, level string) (*Stream, erro
 			s.Type = "flac"
 		}
 	}
-	if s.Type != "" && s.Type != "mp3" && s.Type != "flac" {
-		return nil, fmt.Errorf("unsupported format %s", s.Type)
+	if !slices.Contains(StreamTypes, s.Type) || Lossless(level) && !slices.Contains(losslessTypes, s.Type) {
+		return nil, &UnsupportedFormatError{Type: s.Type}
 	}
 	if d.Peak != nil {
 		s.Peak = *d.Peak
@@ -666,8 +764,20 @@ func streamFromSongURLData(code int, d songURLData, level string) (*Stream, erro
 	if !slices.Contains(Levels, s.Level) {
 		s.Level = level
 	}
-	s.URL = strings.Replace(d.URL, "http://", "https://", 1)
+	s.URL = upgradeStreamURL(d.URL)
 	return &s, nil
+}
+
+// upgradeStreamURL upgrades domain HTTP stream URLs to HTTPS while leaving
+// IP-literal CDN nodes on HTTP so TLS hostname verification does not fail.
+func upgradeStreamURL(raw string) string {
+	if !strings.HasPrefix(raw, "http://") {
+		return raw
+	}
+	if u, err := url.Parse(raw); err == nil && net.ParseIP(u.Hostname()) != nil {
+		return raw
+	}
+	return strings.Replace(raw, "http://", "https://", 1)
 }
 
 // Lyrics returns a track's timed lyrics, their translation if any, and
@@ -675,6 +785,20 @@ func streamFromSongURLData(code int, d songURLData, level string) (*Stream, erro
 // desktop client's API serves. The web API answers some songs with no
 // lyrics that the desktop client's has: their lines come from it then.
 func Lyrics(id int64) (lrc, translation, yrc string, err error) {
+	t, err := LyricsWithRoman(id)
+	return t.LRC, t.Translation, t.YRC, err
+}
+
+// LyricTexts are what Lyrics returns, and the romanization of the lines,
+// an LRC, where NetEase has one: Japanese, Korean and the like read out in
+// Latin letters, syllable by syllable.
+type LyricTexts struct {
+	LRC, Translation, YRC, Roman string
+}
+
+// LyricsWithRoman is Lyrics, with the romanization.
+func LyricsWithRoman(id int64) (LyricTexts, error) {
+	var lrc, translation, yrc string
 	var res struct {
 		Lrc struct {
 			Lyric string `json:"lyric"`
@@ -682,10 +806,13 @@ func Lyrics(id int64) (lrc, translation, yrc string, err error) {
 		Tlyric struct {
 			Lyric string `json:"lyric"`
 		} `json:"tlyric"`
+		Romalrc struct {
+			Lyric string `json:"lyric"`
+		} `json:"romalrc"`
 	}
-	q := url.Values{"id": {strconv.FormatInt(id, 10)}, "lv": {"1"}, "tv": {"-1"}}
-	if err = get("/api/song/lyric", q, &res); err != nil {
-		return "", "", "", err
+	q := url.Values{"id": {strconv.FormatInt(id, 10)}, "lv": {"1"}, "tv": {"-1"}, "rv": {"-1"}}
+	if err := get("/api/song/lyric", q, &res); err != nil {
+		return LyricTexts{}, err
 	}
 	var words struct {
 		Lrc struct {
@@ -694,30 +821,51 @@ func Lyrics(id int64) (lrc, translation, yrc string, err error) {
 		Tlyric struct {
 			Lyric string `json:"lyric"`
 		} `json:"tlyric"`
+		Romalrc struct {
+			Lyric string `json:"lyric"`
+		} `json:"romalrc"`
 		Yrc struct {
 			Lyric string `json:"lyric"`
 		} `json:"yrc"`
 		Ytlrc struct {
 			Lyric string `json:"lyric"`
 		} `json:"ytlrc"`
+		Yromlrc struct {
+			Lyric string `json:"lyric"`
+		} `json:"yromlrc"`
 	}
 	data := map[string]any{"id": strconv.FormatInt(id, 10), "cp": false, "tv": 0, "lv": 0, "rv": 0, "kv": 0, "yv": 0, "ytv": 0, "yrv": 0}
 	if eapiPost("/api/song/lyric/v1", data, &words) == nil {
 		yrc = words.Yrc.Lyric
 	}
 	lrc, translation = res.Lrc.Lyric, res.Tlyric.Lyric
+	roman := res.Romalrc.Lyric
 	if lrc == "" {
 		lrc = words.Lrc.Lyric
 	}
 	if translation == "" {
 		translation = words.Tlyric.Lyric
 	}
+	if roman == "" {
+		roman = words.Romalrc.Lyric
+	}
 	// Word-timed lines can have different times from the ordinary LRC;
 	// use the translation paired with them when both are available.
 	if yrc != "" && words.Ytlrc.Lyric != "" {
 		translation = words.Ytlrc.Lyric
 	}
-	return lrc, translation, yrc, nil
+	if yrc != "" && words.Yromlrc.Lyric != "" {
+		roman = words.Yromlrc.Lyric
+	}
+	if placeholderLyrics(lrc) && yrc == "" {
+		// None in the catalog: a song of the listener's cloud drive may
+		// have its own there (cloud_lyrics.go).
+		lrc, translation, roman = "", "", ""
+		if clrc, cyrc, err := cloudLyricsOf(id); err == nil {
+			lrc, yrc = clrc, cyrc
+		}
+	}
+	return LyricTexts{LRC: lrc, Translation: translation, YRC: yrc, Roman: roman}, nil
 }
 
 // Sized asks the image CDN for a picture of n×n pixels. A local cover is
@@ -756,9 +904,25 @@ func LocalSize(raw string) (string, int) {
 // Fetch returns what is at raw, a cover the image CDN serves or a local
 // file, whole, whatever the size Sized asked for.
 func Fetch(raw string) ([]byte, error) {
+	return FetchLimited(raw, 0)
+}
+
+var errFetchTooLarge = errors.New("image exceeds byte limit")
+
+// FetchLimited uses the same cover source as Fetch with an optional byte
+// limit. A non-positive limit leaves the read unbounded.
+func FetchLimited(raw string, limit int64) ([]byte, error) {
 	raw, _ = LocalSize(raw)
 	if path, ok := localPath(raw); ok {
-		return os.ReadFile(path)
+		if limit <= 0 {
+			return os.ReadFile(path)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		return readImageBytes(file, limit)
 	}
 	req, err := http.NewRequest("GET", raw, nil)
 	if err != nil {
@@ -773,7 +937,29 @@ func Fetch(raw string) ([]byte, error) {
 	if res.StatusCode != http.StatusOK {
 		return nil, errors.New(res.Status)
 	}
-	return io.ReadAll(res.Body)
+	if limit > 0 && res.ContentLength > limit {
+		return nil, errFetchTooLarge
+	}
+	return readImageBytes(res.Body, limit)
+}
+
+func readImageBytes(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(r)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) == limit {
+		var extra [1]byte
+		if _, err := io.ReadFull(r, extra[:]); err == nil {
+			return nil, errFetchTooLarge
+		} else if err != io.EOF {
+			return nil, err
+		}
+	}
+	return data, nil
 }
 
 // localPath returns the file raw names, if it names one rather than a

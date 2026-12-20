@@ -17,7 +17,10 @@ type Line struct {
 	End         time.Duration
 	Text        string
 	Translation string
-	Words       []Word
+	// Roman is how the line reads, in the Latin alphabet: NetEase's
+	// romanization of Japanese, Korean and the like, syllable by syllable.
+	Roman string
+	Words []Word
 	// Timed says the words carry their own times, as NetEase's word-timed
 	// lyrics give them; else they share the line's time evenly.
 	Timed bool
@@ -130,24 +133,42 @@ func Build(lrc, translation, yrc string) []Line {
 			lines[i].Words = SpreadWords(lines[i].Text, lines[i].At, end)
 		}
 	}
-	// Translations go to the line nearest their time: word-timed lines
-	// start a little off the timed lines the translation follows.
-	for _, t := range parseLRC(translation) {
+	// Translations go to the line nearest their time.
+	trans := parseLRC(translation)
+	used := make([]bool, len(trans))
+	for k, t := range trans {
 		if t.Text == "" {
 			continue
 		}
-		best, bestGap := -1, 1500*time.Millisecond
-		for i := range lines {
-			gap := lines[i].At - t.At
-			if gap < 0 {
-				gap = -gap
-			}
-			if gap < bestGap {
-				best, bestGap = i, gap
-			}
-		}
-		if best >= 0 && lines[best].Translation == "" {
+		if best := nearest(lines, t.At); best >= 0 && lines[best].Translation == "" {
 			lines[best].Translation = t.Text
+			used[k] = true
+		}
+	}
+	if yrc == "" || len(trans) == 0 {
+		return lines
+	}
+	// Word-timed lines can start well off the timed lines a translation
+	// follows, two seconds and more (#221): those left without one take it
+	// through the timed line of the same words.
+	var timed []Line
+	var of []int // the translation of each timed line, or -1
+	for _, l := range parseLRC(lrc) {
+		if l.Text != "" {
+			timed = append(timed, l)
+			of = append(of, -1)
+		}
+	}
+	for k, t := range trans {
+		if best := nearest(timed, t.At); t.Text != "" && best >= 0 && of[best] < 0 {
+			of[best] = k
+		}
+	}
+	pair, _, _ := align(lines, timed)
+	for i, j := range pair {
+		if k := of[i]; j >= 0 && k >= 0 && !used[k] && lines[j].Translation == "" {
+			lines[j].Translation = trans[k].Text
+			used[k] = true
 		}
 	}
 	return lines
@@ -155,38 +176,72 @@ func Build(lrc, translation, yrc string) []Line {
 
 // KeepTranslations gives the lines of more, word-timed lyrics from
 // elsewhere, the translations of from, NetEase's, if it has any: each goes
-// to the line of more nearest its time, in place of more's own (Kugou's
-// are often a machine's). Without any in from, more keeps its own.
+// to the line of more of the same words, else the nearest its time, the
+// sources' offset taken off (align), in place of more's own (Kugou's are
+// often a machine's). Without any in from, more keeps its own.
 func KeepTranslations(more, from []Line) []Line {
 	has := false
 	for _, f := range from {
 		has = has || f.Translation != ""
 	}
 	if !has {
-		return more
+		return KeepRoman(more, from)
 	}
 	for i := range more {
 		more[i].Translation = ""
 	}
-	for _, f := range from {
-		if f.Translation == "" {
-			continue
-		}
-		best, bestGap := -1, 1500*time.Millisecond
-		for i := range more {
-			gap := more[i].At - f.At
-			if gap < 0 {
-				gap = -gap
-			}
-			if gap < bestGap {
-				best, bestGap = i, gap
-			}
-		}
-		if best >= 0 && more[best].Translation == "" {
+	pair, _, _ := align(more, from)
+	for i, f := range from {
+		if best := pair[i]; f.Translation != "" && best >= 0 && more[best].Translation == "" {
 			more[best].Translation = f.Translation
 		}
 	}
+	return KeepRoman(more, from)
+}
+
+// KeepRoman gives the lines of more the romanizations of from, each to the
+// line paired with it as translations are, where more has none of its own.
+func KeepRoman(more, from []Line) []Line {
+	pair, _, _ := align(more, from)
+	for i, f := range from {
+		if f.Roman == "" {
+			continue
+		}
+		if best := pair[i]; best >= 0 && more[best].Roman == "" {
+			more[best].Roman = f.Roman
+		}
+	}
 	return more
+}
+
+// AddRoman pairs lines with the romanization roman, an LRC: each of its
+// lines goes to the line nearest its time, as translations do.
+func AddRoman(lines []Line, roman string) []Line {
+	for _, r := range parseLRC(roman) {
+		if r.Text == "" {
+			continue
+		}
+		if best := nearest(lines, r.At); best >= 0 && lines[best].Roman == "" {
+			lines[best].Roman = r.Text
+		}
+	}
+	return lines
+}
+
+// nearest returns the line of lines nearest at, within a second and a half,
+// or -1.
+func nearest(lines []Line, at time.Duration) int {
+	best, bestGap := -1, 1500*time.Millisecond
+	for i := range lines {
+		gap := lines[i].At - at
+		if gap < 0 {
+			gap = -gap
+		}
+		if gap < bestGap {
+			best, bestGap = i, gap
+		}
+	}
+	return best
 }
 
 // mergeLyrics pairs timed lines with their translations, without words'
@@ -255,15 +310,22 @@ func IsPlain(lines []Line) bool {
 	return len(lines) > 0 && lines[0].At >= Untimed
 }
 
-// FromText makes the lines of lyrics a file carries: LRC, timed, when they
-// have its times, else plain lines, one for each line of text.
+// FromText makes the lines of lyrics a file carries: word-timed, when they
+// are NetEase's word-timed lyrics or enhanced LRC (parseWordLRC); LRC,
+// timed, when they have its times; else plain lines, one for each line of
+// text.
 func FromText(text string) []Line {
 	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
 	if text == "" {
 		return nil
 	}
-	if lrcTime.MatchString(text) {
-		return Build(text, "", "")
+	switch {
+	case hasYRC(text):
+		return parseYRC(text)
+	case lrcTime.MatchString(text):
+		// Word times or not, through parseWordLRC: a file may write its
+		// translation under each line, at the same time.
+		return parseWordLRC(text)
 	}
 	var lines []Line
 	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
-	"strings"
 	"time"
 
 	"netease-music-mygo/internal/netease"
@@ -13,15 +12,30 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// qqPage and neteasePage are how many songs each source lists at most:
-// a search lists both, the one after the other.
+// qqPage and neteasePage are how many songs each source lists at most: a
+// search lists both, the one after the other. QQ Music is asked for a few,
+// as its search is a page of songs the player resolves one at a time.
 const (
-	qqPage      = 8
-	neteasePage = 8
+	qqPage      = 5
+	neteasePage = 10
 )
 
-// qqHits is what QQ Music found for a search: the songs it could resolve
-// a stream and lyrics for, which the player plays as NetEase's own.
+// qqSearchFor is how long what QQ Music found for a query is kept: the
+// site counts the requests it answers, and a search searched again asks
+// for the same thing. qqSearchedKeep is how many searches are kept at most.
+const (
+	qqSearchFor    = 10 * time.Minute
+	qqSearchedKeep = 24
+)
+
+// qqCached is what a search of QQ Music found, and when.
+type qqCached struct {
+	tracks []netease.Track
+	at     time.Time
+}
+
+// qqHits is what QQ Music found for a search: the songs it lists, which
+// the player plays as NetEase's own.
 type qqHits struct {
 	query   string
 	tracks  []netease.Track
@@ -29,13 +43,17 @@ type qqHits struct {
 	loading bool
 }
 
-// loadQQ searches QQ Music for q, whose songs are the ones a search
-// lists. A search answered after another was asked for is dropped.
+// loadQQ searches QQ Music for q, whose songs are the ones a search lists.
+// A search answered after another was asked for is dropped.
 func (a *app) loadQQ(q string) {
+	if c, ok := a.qqSearched[q]; ok && len(c.tracks) > 0 && time.Since(c.at) < qqSearchFor {
+		a.qq = qqHits{query: q, tracks: c.tracks}
+		return
+	}
 	a.qq = qqHits{query: q, loading: true}
 	gen := a.accountGen
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		songs, err := qq.Search(ctx, q, qqPage)
 		a.post(func() {
@@ -44,28 +62,23 @@ func (a *app) loadQQ(q string) {
 			}
 			a.qq.loading = false
 			if err != nil {
-				msg := "QQ 音乐暂时搜不到，稍后再试"
-				if strings.Contains(err.Error(), "频繁") {
-					msg = "QQ 音乐请求太频繁，歇一分钟再搜"
-				}
-				a.qq.err = msg
+				a.qq.err = "QQ 音乐暂时搜不到，稍后再试"
 				return
 			}
-			tracks := make([]netease.Track, 0, len(songs))
-			for _, s := range songs {
-				tracks = append(tracks, netease.Track{
-					ID:       qqID(s.MID),
-					Name:     s.Title,
-					Artists:  []netease.Artist{{Name: s.Singer}},
-					Album:    netease.Album{Name: "QQ音乐", PicURL: s.Cover},
-					Duration: s.Duration.Milliseconds(),
-					ExtURL:   s.URL,
-					ExtType:  s.Type,
-					ExtSize:  s.Size,
-					ExtLRC:   s.LRC,
-				})
-			}
+			tracks := qqTracksOf(songs)
 			a.qq.tracks = tracks
+			if len(tracks) == 0 {
+				return
+			}
+			if a.qqSearched == nil {
+				a.qqSearched = map[string]qqCached{}
+			}
+			if len(a.qqSearched) >= qqSearchedKeep {
+				// Started over rather than growing with every search of a
+				// long session: each keeps a handful of songs.
+				clear(a.qqSearched)
+			}
+			a.qqSearched[q] = qqCached{tracks: tracks, at: time.Now()}
 		})
 	}()
 }
@@ -79,9 +92,9 @@ func qqID(mid string) int64 {
 	return -int64(h.Sum64()%1e15) - 1
 }
 
-// searchSongs lists what a search found: NetEase's songs, then QQ Music's,
+// searchTracks lists what a search found: NetEase's songs, then QQ Music's,
 // which the search adds as its own answer arrives.
-func (a *app) searchSongs(r route, d *searchData) []netease.Track {
+func (a *app) searchTracks(r route, d *searchData) []netease.Track {
 	own := d.res.Songs
 	if len(own) > neteasePage {
 		own = own[:neteasePage]
@@ -103,8 +116,11 @@ func (a *app) searchSub(r route, d *searchData, kind string) string {
 	if a.qq.loading {
 		return "搜索 · 正在搜索 QQ 音乐"
 	}
-	return fmt.Sprintf("搜索 · 找到 %d 首（网易云 %d + QQ 音乐 %d）",
-		len(a.searchSongs(r, d)), min(neteasePage, len(d.res.Songs)), len(a.qq.tracks))
+	own := min(neteasePage, len(d.res.Songs))
+	if a.qq.err != "" {
+		return fmt.Sprintf("搜索 · 找到 %d 首（网易云 %d + QQ 音乐暂不可用）", own, own)
+	}
+	return fmt.Sprintf("搜索 · 找到 %d 首（网易云 %d + QQ 音乐 %d）", own+len(a.qq.tracks), own, len(a.qq.tracks))
 }
 
 // qqNote says how the search of QQ Music went, under its songs: that it

@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"log"
 
 	"github.com/egoist/mygo"
 	"golang.org/x/image/vector"
@@ -45,7 +46,7 @@ func (a *app) syncThumbs() {
 			playing: a.pl.Playing(),
 			dark:    a.thumbDark,
 			liked:   a.isLiked(tr),
-			canLike: tr.LocalPath == "",
+			canLike: !heartless(tr),
 		}
 	}
 	st.switcher = a.altTab
@@ -72,14 +73,19 @@ func (a *app) syncThumbs() {
 		// The new cover is in. Until it is, the one before stays: going
 		// back to the window in between, which shows nothing while it is
 		// minimized or in the tray, left the thumbnail blank.
-		if at != nil && !window && at.track != st.track {
-			// Windows 10 kept the last thumbnail's frame for a new cover
-			// and stretched it until the pointer came back over the
-			// taskbar (a viewer, 1.3.1). Off and on again in the same
-			// breath, DWM measures the new one afresh.
-			a.win.SetThumbnail(nil)
-		}
-		a.win.SetThumbnail(a.pl.Cover())
+		//
+		// The cover changes in place, never off and on again. The taskbar
+		// lays the thumbnail out with the bitmap DWM holds; without one it
+		// asks, and an answer not given at once came too late: it took the
+		// window's wide frame and stretched the cover into it the first
+		// time the pointer came after each song (#89, #223). The framework
+		// now gives DWM each cover as it comes, so it never has to ask.
+		// Turning the thumbnail off and on (1.3.1, widened by #92) only
+		// made DWM ask again.
+		//
+		// Match the player bar for animated WebP art: the system's
+		// image decoder needs a still frame rather than the animation.
+		a.win.SetThumbnail(stillCover(a.pl.Cover()))
 	}
 	if st.track == 0 {
 		a.win.SetThumbButtons(nil)
@@ -131,14 +137,19 @@ func (a *app) hasSong() bool {
 	return tr != nil && tr.ID != 0
 }
 
-// readTaskbarDark notes whether the taskbar is dark, which the glyphs take
-// the other color of: the tray's icon knows, else the system's appearance
+// readTaskbarDark notes whether the taskbar is dark, which the glyphs and
+// the tray's icon take the other color of: the tray's icon knows, else the system's appearance
 // says. It is read as the appearance changes, not by every frame.
 func (a *app) readTaskbarDark() {
 	if a.tray != nil {
 		a.thumbDark = a.tray.Dark()
 	} else {
 		a.thumbDark = mygo.Theme.IsDark()
+	}
+	if a.tray != nil {
+		if err := a.tray.SetIcon(trayIcon(a.thumbDark)); err != nil {
+			log.Println("tray icon:", err)
+		}
 	}
 	a.syncThumbs()
 }

@@ -30,7 +30,6 @@ import (
 const (
 	eapiDomain = "https://interfacepc.music.163.com"
 	eapiKey    = "e82ckenh8dichen8"
-	eapiUA     = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
 )
 
 // The desktop client this app speaks as.
@@ -40,6 +39,11 @@ var eapiClient = map[string]string{
 	"osver":   "Microsoft-Windows-10-Professional-build-19045-64bit",
 	"channel": "netease",
 }
+
+// eapiUA is that client's user agent. It has to be the client the header
+// names: with the iPhone app's and a Windows header NetEase takes a request
+// for forged, and refuses songs' addresses with -460, 检测到您的网络环境存在风险.
+var eapiUA = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/" + eapiClient["appver"]
 
 var (
 	deviceOnce sync.Once
@@ -101,31 +105,11 @@ func eapiSend(ctx context.Context, as eapiAs, path string, data map[string]any, 
 	if as.client != nil {
 		client = as.client
 	}
-	header := map[string]string{
-		"osver":       client["osver"],
-		"deviceId":    device(),
-		"os":          client["os"],
-		"appver":      client["appver"],
-		"versioncode": "140",
-		"mobilename":  "",
-		"buildver":    fmt.Sprint(time.Now().Unix()),
-		"resolution":  "1920x1080",
-		"channel":     client["channel"],
-		"requestId":   fmt.Sprintf("%d_%04d", time.Now().UnixMilli(), time.Now().Nanosecond()%1000),
-		"__csrf":      "",
-	}
 	cookies := as.cookies
 	if cookies == nil {
 		cookies = httpClient.Jar.Cookies(siteURL)
 	}
-	for _, c := range cookies {
-		switch c.Name {
-		case "MUSIC_U", "NMTID":
-			header[c.Name] = c.Value
-		case "__csrf":
-			header["__csrf"] = c.Value
-		}
-	}
+	header := eapiHeader(client, device(), cookies, time.Now())
 	data["header"] = header
 	data["e_r"] = false
 	params, err := eapiEncrypt(path, data)
@@ -144,33 +128,80 @@ func eapiSend(ctx context.Context, as eapiAs, path string, data map[string]any, 
 	if err != nil {
 		return err
 	}
-	var cookie []string
-	for k, v := range header {
-		cookie = append(cookie, url.QueryEscape(k)+"="+url.QueryEscape(v))
-	}
-	req.Header.Set("Cookie", strings.Join(cookie, "; "))
+	req.Header.Set("Cookie", eapiCookie(header))
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	// Sent by hand: the jar would add the site's cookies to these.
+	start := time.Now()
 	res, err := (&http.Client{Timeout: httpClient.Timeout}).Do(req)
 	if err != nil {
+		diagReply("EAPI", path, start, nil, nil, err)
 		return err
 	}
 	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	var status apiError
+	switch {
+	case err != nil:
+		diagReply("EAPI", path, start, nil, nil, err)
+	case json.Unmarshal(body, &status) != nil:
+		diagReply("EAPI", path, start, res, nil, fmt.Errorf("http %d, not JSON: %q", res.StatusCode, diagPrefix(body)))
+	default:
+		diagReply("EAPI", path, start, res, &status, nil)
+	}
 	// Keep what it sets for the site, whichever host set it: not for a
 	// session of its own, which may no longer be the one signed in.
 	if set := res.Cookies(); len(set) > 0 && as.cookies == nil {
+		session := false
 		for _, c := range set {
 			c.Domain = ""
 			c.Path = "/"
+			session = session || c.Name == "MUSIC_U"
 		}
 		httpClient.Jar.SetCookies(siteURL, set)
+		if session {
+			diagf("session now %s", diagSession())
+		}
 	}
-	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(body, out)
+}
+
+// eapiHeader is shared with private messaging, whose cookies belong to a
+// captured account. It never reads a global jar or the device file itself.
+func eapiHeader(client map[string]string, deviceID string, cookies []*http.Cookie, now time.Time) map[string]string {
+	header := map[string]string{
+		"osver":       client["osver"],
+		"deviceId":    deviceID,
+		"os":          client["os"],
+		"appver":      client["appver"],
+		"versioncode": "140",
+		"mobilename":  "",
+		"buildver":    fmt.Sprint(now.Unix()),
+		"resolution":  "1920x1080",
+		"channel":     client["channel"],
+		"requestId":   fmt.Sprintf("%d_%04d", now.UnixMilli(), now.Nanosecond()%1000),
+		"__csrf":      "",
+	}
+	for _, c := range cookies {
+		switch c.Name {
+		case "MUSIC_U", "NMTID":
+			header[c.Name] = c.Value
+		case "__csrf":
+			header["__csrf"] = c.Value
+		}
+	}
+	return header
+}
+
+func eapiCookie(header map[string]string) string {
+	var cookie []string
+	for k, v := range header {
+		cookie = append(cookie, url.QueryEscape(k)+"="+url.QueryEscape(v))
+	}
+	return strings.Join(cookie, "; ")
 }
 
 // eapiOK calls path through the eapi with data, and fails unless NetEase

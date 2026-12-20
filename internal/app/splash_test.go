@@ -21,7 +21,7 @@ func TestSplashPaintsOnlyAndEnds(t *testing.T) {
 	tt.Frame()
 	before := builds
 	var shots []image.Image
-	for ms := 0; ms <= 1300; ms += 16 {
+	for ms := 0; ms <= 2600; ms += 16 {
 		tt.Advance(16 * time.Millisecond)
 		if tt.FramePending() {
 			tt.Frame()
@@ -51,5 +51,49 @@ func TestSplashPaintsOnlyAndEnds(t *testing.T) {
 		png.Encode(f, sheet)
 		f.Close()
 		fmt.Println("frames at 0, 200, 400, 600, 800, 1000 ms")
+	}
+}
+
+// The start takes 2.5 s, whatever the page: the icon and its name hold,
+// then the record flies.
+func TestSplashTakesItsTime(t *testing.T) {
+	if splashTime(splashHoldAt+splashHold/2) != splashHoldAt {
+		t.Error("not held")
+	}
+	if splashTime(splashTotal) != splashEnd {
+		t.Error("the course does not end with the start")
+	}
+	a := playerBarLayoutApp()
+	a.splashed, a.motion = false, motionFull
+	tt := ui.NewTester(a.view, 1200, 780)
+	tt.Frame()
+	run := func(ms int) {
+		for ; ms > 0; ms -= 16 {
+			tt.Advance(16 * time.Millisecond)
+			if tt.FramePending() {
+				tt.Frame()
+			}
+		}
+	}
+	run(2300)
+	if a.splashed {
+		t.Fatal("went before 2.5 s")
+	}
+	run(400)
+	if !a.splashed {
+		t.Fatal("the start never went")
+	}
+}
+
+// The icon stands in the middle of the window, which the veil covers, not
+// of the page beside the sidebar (#249).
+func TestSplashCentered(t *testing.T) {
+	r := ui.Rect{X: 0, Y: 0, W: 1200, H: 780}
+	x, y := splashCenter(r)
+	if x != 600 {
+		t.Errorf("the icon stands at x %v of 1200", x)
+	}
+	if y > 390 || y < 390-40 {
+		t.Errorf("the icon stands at y %v of 780", y)
 	}
 }

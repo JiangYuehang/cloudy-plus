@@ -39,6 +39,10 @@ func themeAccent(p palette, chosen string) palette {
 	}
 	p.bg = p.bg.Mix(c, bg)
 	p.sidebar = p.sidebar.Mix(c, side)
+	// The panes with no glass, a drawer's or a menu's, take it as the
+	// sidebar does: a surface of its own over the page, which kept its own
+	// grey whatever the color chosen.
+	p.pane = p.pane.Mix(c, side)
 	return p
 }
 
@@ -92,9 +96,6 @@ type accentPick struct {
 // whose color the app takes at once, and keeps when the well closes.
 func (a *app) accentDialog(c *ui.Context) {
 	d := &a.settingsView.accentDraft
-	if !d.open && !d.dirty {
-		return
-	}
 	p := a.pal
 	a.dialog(c, "accent", 0.35, &d.open, func(panel ui.Element) {
 		a.pane(panel, 20, false)

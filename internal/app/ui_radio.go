@@ -15,8 +15,12 @@ import (
 
 const heartRadio = "heart"
 
-// Tests replace the personal feed without signing in to a real account.
-var personalFM = netease.PersonalFM
+// Tests replace the personal feed and heart mode without signing in to a
+// real account.
+var (
+	personalFM = netease.PersonalFM
+	heartMode  = netease.HeartMode
+)
 
 var fmModes = []struct{ mode, label string }{
 	{netease.FMDefault, "推荐"},
@@ -45,7 +49,7 @@ func radioLabel(name string) string {
 func playable(tracks []netease.Track) []netease.Track {
 	var out []netease.Track
 	for _, t := range tracks {
-		if t.Playable() {
+		if tryable(&t) {
 			out = append(out, t)
 		}
 	}
@@ -87,7 +91,7 @@ func (a *app) radioFeed(name string) func(got func([]netease.Track)) {
 				return
 			}
 			start, last := q[0].ID, q[len(q)-1].ID
-			fetch = func() ([]netease.Track, error) { return netease.HeartMode(last, start, pid) }
+			fetch = func() ([]netease.Track, error) { return heartMode(last, start, pid) }
 		default:
 			got(nil)
 			return
@@ -136,27 +140,26 @@ func (a *app) startRadio(name, failed string) {
 	})
 }
 
-// A request belongs to one login and one playback selection. Even two
-// requests for the same station must not accept one another's results.
-type radioRequest struct{ gen, playback, account int }
-
-func (a *app) requestRadio(name string) radioRequest {
-	a.radioGen++
+// requestRadio asks for the first songs of the radio name.
+func (a *app) requestRadio(name string) playRequest {
+	req := a.requestPlay()
 	a.radioStarting = name
-	return radioRequest{a.radioGen, a.pl.RadioGeneration(), a.accountGen}
+	return req
 }
 
+// cancelRadioStart forgets the radio asked for, if one is.
 func (a *app) cancelRadioStart() {
-	a.radioGen++
-	a.radioStarting = ""
+	if a.radioStarting != "" {
+		a.requestPlay()
+	}
 }
 
-func (a *app) acceptRadio(req radioRequest) bool {
-	if req.gen != a.radioGen {
+func (a *app) acceptRadio(req playRequest) bool {
+	if req.gen != a.playGen {
 		return false
 	}
 	a.radioStarting = ""
-	return req.playback == a.pl.RadioGeneration() && req.account == a.accountGen
+	return a.acceptPlay(req)
 }
 
 // chooseFMMode leaves style roaming, including a pending first response.
@@ -243,7 +246,7 @@ func (a *app) startHeartMode() {
 		var more []netease.Track
 		var err error
 		if seed != nil {
-			more, err = netease.HeartMode(seed.ID, seed.ID, pid)
+			more, err = heartMode(seed.ID, seed.ID, pid)
 		}
 		a.post(func() {
 			if !a.acceptRadio(req) {
@@ -261,6 +264,20 @@ func (a *app) startHeartMode() {
 			a.pl.PlayRadio(heartRadio, append([]netease.Track{*seed}, more...), a.radioFeed(heartRadio))
 		})
 	}()
+}
+
+// heartPick reports whether tr, picked in the list the page shows, goes on
+// in heart mode rather than ending it: heart mode plays, and the list is
+// the liked songs, which heart mode is made of (#235).
+func (a *app) heartPick(tr *netease.Track) bool {
+	return a.pl.Radio() == heartRadio && a.route.page == pagePlaylist &&
+		a.isLikedPlaylist(a.route.id) && tr.ID > 0 && tr.ProgramID == 0 && tr.LocalPath == ""
+}
+
+// heartFrom plays tr in heart mode, which goes on with songs like it.
+func (a *app) heartFrom(tr netease.Track) {
+	a.cancelRadioStart()
+	a.pl.PlayRadio(heartRadio, []netease.Track{tr}, a.radioFeed(heartRadio))
 }
 
 // fmPage is the personal FM: what it plays, large, over its cover's

@@ -15,7 +15,7 @@ import (
 // directory: on quitting, and every little while as it plays, in case the
 // app does not get to quit.
 
-func sessionPath() (string, error) {
+var sessionPath = func() (string, error) {
 	dir, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
 		return "", err
@@ -23,13 +23,35 @@ func sessionPath() (string, error) {
 	return filepath.Join(dir, "session.json"), nil
 }
 
-// saveSession keeps where playback is, if it moved on since last kept.
+// playbackSession keeps the queue and its playlist source in the same file.
+type playbackSession struct {
+	player.Session
+	Playlist *resumeSource `json:"playlist,omitempty"`
+}
+
+// saveSession keeps where playback is, if it moved on since last kept,
+// and drops the kept file once the queue is emptied.
 func (a *app) saveSession() {
+	a.followResume()
+	a.saveResume()
 	s, ok := a.pl.Session()
 	if !ok {
+		if len(a.pl.Queue()) == 0 && a.savedSession != "" {
+			path, err := sessionPath()
+			if err != nil {
+				return
+			}
+			if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+				a.savedSession = ""
+			}
+		}
 		return
 	}
-	b, err := json.Marshal(s)
+	snapshot := playbackSession{Session: s}
+	if r := &a.resume; s.Radio == "" && r.from > 0 && r.gen == a.pl.RadioGeneration() {
+		snapshot.Playlist = &resumeSource{ID: r.from, Songs: r.songs}
+	}
+	b, err := json.Marshal(snapshot)
 	if err != nil || string(b) == a.savedSession {
 		return
 	}
@@ -49,6 +71,10 @@ const sessionEvery = 30 * time.Second
 // keepSession saves the session a while after playback changed, and every
 // while again as it plays. Paused, nothing is due, and the app sleeps.
 func (a *app) keepSession() {
+	if len(a.pl.Queue()) == 0 {
+		a.saveSession()
+		return
+	}
 	if a.sessionDue {
 		return
 	}
@@ -83,12 +109,23 @@ func (a *app) restoreSession() {
 	if err != nil {
 		return
 	}
-	var s player.Session
+	var s playbackSession
 	if json.Unmarshal(b, &s) != nil {
 		return
 	}
 	a.savedSession = string(b)
-	a.pl.Restore(s)
+	if !a.pl.Restore(s.Session) {
+		return
+	}
+	a.loadResume()
+	r := &a.resume
+	r.from, r.songs, r.gen = 0, nil, a.pl.RadioGeneration()
+	if p := s.Playlist; s.Radio == "" && p != nil && p.ID > 0 && len(p.Songs) > 0 {
+		r.from, r.songs = p.ID, p.Songs
+	}
+	// Kept from the last run, the songs say what the listener could play
+	// then: a membership renewed since lets them play more.
+	a.recheckQueue(true)
 	if s.Radio != "" && a.pl.Current() != nil {
 		a.pl.AttachRadio(s.Radio, a.radioFeed(s.Radio))
 	}

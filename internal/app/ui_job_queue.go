@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"strconv"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -303,7 +302,7 @@ func (a *app) queueDialog(c *ui.Context, q *queueWindow, entries []queueEntry, w
 		// three songs are not lost in a tall empty pane.
 		tall := min(560, h-80)
 		panel.Width(min(680, w-80)).Height(min(tall, max(300, 170+float32(len(entries))*66))).TextColor(ink.text)
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		panel.Children(func() {
 			dialogHeader(c, ink, spec.title, sub, func() { q.open = false })
 			fill, edge := a.cardColors()
@@ -316,8 +315,31 @@ func (a *app) queueDialog(c *ui.Context, q *queueWindow, entries []queueEntry, w
 					})
 					return
 				}
-				ui.List(c.Key(spec.id+"-list"), &q.list, len(entries), func(i int) {
-					a.queueRow(c, q, &spec, entries[i], i)
+				// A song taken off the list, or done, leaves where it was,
+				// those after it closing up (list_leave.go).
+				list := "jobs:" + spec.id
+				keys := make([]any, len(entries))
+				for i, e := range entries {
+					keys[i] = e.key
+				}
+				leaving := a.keyedRowsLeaving(c, list, spec.id, keys, func(i int) any { return entries[i] }, 10)
+				for _, l := range leaving {
+					e := l.item.(queueEntry)
+					l.draw = func(c *ui.Context) { a.queueRow(c, q, &spec, e, -1) }
+				}
+				now := c.Now()
+				ui.List(c.Key(spec.id+"-list"), &q.list, len(entries)+len(leaving), func(n int) {
+					i, gone := leaveRow(leaving, n)
+					if gone != nil {
+						a.leaveGhost(c, leaving, gone, 0)
+						return
+					}
+					row := ui.Column(c.Key(entries[i].key))
+					if y := a.leaveShift(leaving, i, 0, now); y > 0 {
+						row.Translate(0, y)
+					}
+					row.Children(func() { a.queueRow(c, q, &spec, entries[i], i) })
+					a.keyedRowLaid(list, entries[i].key, row.LayoutBounds().H)
 				}).Grow(1).Padding(6)
 			})
 			chosen := q.chosen(entries)
@@ -359,7 +381,7 @@ func (a *app) queueRow(c *ui.Context, q *queueWindow, spec *queueSpec, e queueEn
 	} else if row.Hovered() {
 		bg = pal.hover
 	}
-	row.Background(row.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+	row.Background(row.AnimateColor("bg", bg, motionHover))
 	row.Children(func() {
 		a.batchCheck(c, selected)
 		if e.cover != "" {

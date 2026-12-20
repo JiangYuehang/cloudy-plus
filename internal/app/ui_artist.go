@@ -86,12 +86,15 @@ type artistData struct {
 	latest        []netease.Track
 	latestLoading bool
 	latestErr     string
+	latestPage    paged // the pages of the newest songs after the first
+	latestTotal   int   // how many songs NetEase says they have, 0 unknown
 	albums        []netease.AlbumProfile
 	albumsPage    paged
 	events        []netease.Event
 	eventsPage    paged
 	eventsBefore  int64 // the time of the last event loaded, the next page's start
 	following     bool  // a follow or unfollow is on its way
+	qq            *qqCatalog // what QQ Music has of a singer whose songs NetEase plays not
 }
 
 // What an artist's page lists: their songs, the most popular or the
@@ -103,8 +106,8 @@ const (
 	artistEvents
 )
 
-// latestCount is how many of an artist's newest songs their page lists;
-// albumsPage and eventsPage how many albums and events load at a time.
+// latestCount, albumsPage and eventsPage are how many of an artist's
+// newest songs, albums and events load at a time.
 const (
 	latestCount = 100
 	albumsPage  = 30
@@ -123,6 +126,11 @@ func (a *app) artist(id int64) *artistData {
 // loadArtist loads an artist's page, and what it lists.
 func (a *app) loadArtist(id int64) {
 	d := a.artist(id)
+	// A singer whose songs QQ Music has and NetEase has no rights to lists
+	// QQ Music's in place of NetEase's, asked once as the page loads.
+	if d.profile != nil && qqCatalogSinger(d.profile) {
+		a.loadQQCatalog(id, d.profile.Name)
+	}
 	switch a.artistTab {
 	case artistLatest:
 		a.loadLatest(id)
@@ -147,6 +155,9 @@ func (a *app) loadArtist(id int64) {
 				return
 			}
 			d.profile = ar
+			if qqCatalogSinger(ar) {
+				a.loadQQCatalog(id, ar.Name)
+			}
 			// Their events are their account's, which their profile names.
 			if a.artistTab == artistEvents && a.route == (route{page: pageArtist, id: id}) {
 				a.loadEvents(id)
@@ -155,23 +166,75 @@ func (a *app) loadArtist(id int64) {
 	}()
 }
 
+// loadLatest loads the first page of an artist's newest songs, and once
+// they are listed, the next (#268: all of them, not the first 100 only).
 func (a *app) loadLatest(id int64) {
 	d := a.artist(id)
-	if d.latest != nil || d.latestLoading {
+	if d.latestLoading || d.latestPage.loading {
 		return
 	}
-	d.latestLoading, d.latestErr = true, ""
+	first := d.latest == nil
+	if !first && !d.latestPage.more {
+		return
+	}
+	if first {
+		d.latestLoading, d.latestErr = true, ""
+	} else {
+		d.latestPage.loading, d.latestPage.err = true, ""
+	}
+	offset := len(d.latest)
 	go func() {
-		songs, err := artistLatestSongs(id, latestCount)
+		songs, more, total, err := artistLatestSongs(id, latestCount, offset)
 		a.post(func() {
-			d.latestLoading = false
-			if err != nil {
-				d.latestErr = "歌曲加载失败"
+			if first {
+				d.latestLoading = false
+				if err != nil {
+					d.latestErr = "歌曲加载失败"
+					return
+				}
+				d.latest, d.latestTotal = songs, total
+				d.latestPage = paged{loaded: true, more: more}
 				return
 			}
-			d.latest = songs
+			d.latestPage.loading = false
+			if err != nil {
+				d.latestPage.err = "歌曲加载失败"
+				return
+			}
+			if total > 0 {
+				d.latestTotal = total
+			}
+			// A song out since the last page shifts the rest by one: what
+			// came again is listed once.
+			seen := make(map[int64]bool, len(d.latest))
+			for _, t := range d.latest {
+				seen[t.ID] = true
+			}
+			added := 0
+			for _, t := range songs {
+				if !seen[t.ID] {
+					seen[t.ID] = true
+					d.latest = append(d.latest, t)
+					added++
+				}
+			}
+			d.latestPage.more = more && added > 0
 		})
 	}()
+}
+
+// artistSongsInAll returns how many songs the artist whose newest songs
+// tracks are has in all, while only some of them are loaded (#307): the
+// count of those listed alone would tell 100, then 200, as pages come.
+func (a *app) artistSongsInAll(tracks []netease.Track) (int, bool) {
+	if a.route.page != pageArtist || a.artistTab != artistLatest {
+		return 0, false
+	}
+	d := a.artists[a.route.id]
+	if d == nil || !d.latestPage.more || len(tracks) != len(d.latest) || d.latestTotal <= len(d.latest) {
+		return 0, false
+	}
+	return d.latestTotal, true
 }
 
 // loadAlbums loads the next page of an artist's albums.
@@ -290,6 +353,11 @@ func (a *app) artistPage(c *ui.Context) {
 		return
 	}
 	songs := d.profile.Songs
+	if a.artistTab != artistLatest {
+		if list := a.qqCatalogOf(d); list != nil {
+			songs = list
+		}
+	}
 	if a.artistTab == artistLatest {
 		switch {
 		case d.latest != nil:
@@ -310,6 +378,12 @@ func (a *app) artistPage(c *ui.Context) {
 			}
 		}
 	}
+	if a.artistTab == artistLatest && d.latest != nil {
+		a.toolRows(c, songs, true, header, func(c *ui.Context) {
+			a.pageFoot(c, &d.latestPage, func() { a.loadLatest(d.profile.ID) })
+		})
+		return
+	}
 	a.toolRows(c, songs, true, header)
 }
 
@@ -327,7 +401,7 @@ func (a *app) scrollPage(c *ui.Context, content func()) {
 // empty says a list has nothing in it.
 func (a *app) empty(c *ui.Context, msg string) {
 	ui.Column(c).Padding(40, 0).Gap(12).AlignItems(ui.Center).AlignSelf(ui.Center).Children(func() {
-		mascotView(c, 72)
+		markView(c, 72, a.pal.muted.Alpha(.5))
 		ui.Text(c, msg).FontSize(13).TextColor(a.pal.muted)
 	})
 }
@@ -343,6 +417,11 @@ func (a *app) artistHeader(c *ui.Context, d *artistData) {
 	if a.artistTab == artistLatest && d.latest != nil {
 		songs = d.latest
 	}
+	if a.artistTab != artistLatest {
+		if list := a.qqCatalogOf(d); list != nil {
+			songs = list
+		}
+	}
 	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 8, 0).Children(func() {
 		photo := ar.Avatar
 		if photo == "" {
@@ -351,7 +430,9 @@ func (a *app) artistHeader(c *ui.Context, d *artistData) {
 		ui.Box(c).Size(artistPhotoSize, artistPhotoSize).Radius(artistPhotoSize/2).Shadow(0, 18, 40, -10, p.cardShade).Children(func() {
 			a.coverFill(c, photo, 600, artistPhotoSize/2)
 		})
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
+		info := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8)
+		a.loadedIn(info, 0)
+		info.Children(func() {
 			ui.Text(c, "歌手").FontSize(12).FontWeight(600).TextColor(p.accent)
 			ui.Text(c, ar.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
 			var meta []string

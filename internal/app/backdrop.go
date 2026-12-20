@@ -128,6 +128,15 @@ type backdropCache struct {
 	leaves leafState // the leaves afloat on the pool
 	moved  float64   // how far the drift went at the last step, in seconds
 	last   time.Time
+	// pointer is the pointer as the silk feels it, swell the music.
+	pointer silkPointer
+	swell   silkSwell
+	// latent is the music as 隐现 takes it, when it was last stepped, and
+	// its mesh, painted at half the window's size.
+	latent     latentState
+	latentAt   time.Time
+	latentMesh *ui.Canvas
+	latentTune latentTune // the tune it was last painted to
 }
 
 // backdrop paints the backdrop behind Now Playing, still or fog.
@@ -135,9 +144,10 @@ func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color, opacity float
 	pl := a.pl
 	fog, still := a.settings.Fog, c.Preferences().ReduceMotion
 	style := a.settings.FogStyle
+	scene := backdropSceneOf(style)
 	cover := tint
 	if fog {
-		tint = a.settings.tintOf(backdropSceneOf(style).id, tint)
+		tint = a.settings.tintOf(scene.id, tint)
 	}
 	ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
 		// The CPU, drawing the fog for want of a GPU, paints far fewer
@@ -148,6 +158,14 @@ func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color, opacity float
 			div = 2
 		}
 		cw, ch := int(r.W/div)+1, int(r.H/div)+1
+		if fog && gpu && (scene.silk || scene.latent) {
+			// The silk's highlights are fine lines, which a smaller canvas,
+			// scaled up, shows in steps as they move: it is painted at the
+			// display's own pixels, which it is light enough for (about a
+			// millisecond at 2560×1600 on an integrated GPU). 隐现's grain is
+			// of whole pixels of the display, which a canvas scaled up blurs.
+			cw, ch = int(r.W*p.Scale())+1, int(r.H*p.Scale())+1
+		}
 		bd := &a.backdropCache
 		bd.cover = cover
 		if bd.canvas != nil {
@@ -161,24 +179,95 @@ func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color, opacity float
 			bd.canvas, bd.before, bd.fadeAt = bd.before, bd.canvas, now
 		}
 		moving := fog && gpu && !still
-		lv, live := pl.Levels()
-		moved := bd.step(now, pl.Playing() && moving, lv, live && moving)
-		aspect := r.W / max(r.H, 1)
-		if fog && backdropSceneOf(style).over != nil {
-			bd.leaves.step(float32(bd.moved), aspect, bd.drift, &bd.beat.drops)
+		var lv [player.Bands]float32
+		var live bool
+		if moving {
+			lv, live = pl.Levels()
 		}
-		leaves := bd.leaves.uniform(aspect)
-		due := now.Sub(bd.at) >= backdropFrame-2*time.Millisecond
-		if bd.canvas == nil || bd.art != art || bd.tint != tint || bd.fog != fog || bd.style != style || moved && due {
+		moved := bd.step(now, pl.Playing() && moving, lv, live)
+		var drops, leaves []float32
+		if fog && scene.drops {
+			drops = bd.beat.uniform()
+		}
+		if fog && scene.over != nil {
+			aspect := r.W / max(r.H, 1)
+			bd.leaves.step(float32(bd.moved), aspect, bd.drift, &bd.beat.drops)
+			leaves = bd.leaves.uniform(aspect)
+		}
+		// Every scene takes the music as the silk does, swelling over a half
+		// second and settling over more: the low end as it is leapt at each
+		// kick, and the bokeh, brighter by half with it, flashed in one frame
+		// (the user's recording, 1.3.7-test.6).
+		bd.swell.step(now, bd.level.group(0, 6), bd.level.group(16, player.Bands))
+		bass := bd.swell.bass
+		frame := backdropFrame
+		var silk *silkInput
+		if fog && scene.silk {
+			silk = &silkInput{bass: bd.swell.bass, high: bd.swell.high}
+			if art != nil {
+				silk.palette = art.palette
+			}
+			if moving {
+				stirred := a.silkStir(&bd.pointer, now, r)
+				silk.pointer = &bd.pointer
+				if stirred {
+					// Following the pointer, at the display's pace, as
+					// anything the hand moves.
+					frame, moved = silkFrame, true
+				} else if !moved && bd.pointer.in {
+					// Still: the silk waits for the pointer to move.
+					p.After(silkWatch)
+				}
+			}
+		}
+		var latent *latentInput
+		if fog && scene.latent {
+			tune := a.settings.latentTune()
+			if moving {
+				dt := now.Sub(bd.latentAt).Seconds()
+				if bd.latentAt.IsZero() || dt > 0.2 {
+					dt = 1.0 / 30
+				}
+				bd.latent.step(dt, bd.speed, lv, live, a.motion != motionFull, tune)
+			}
+			bd.latentAt = now
+			latent = &latentInput{state: bd.latent, grain: gpu, scale: p.Scale(), tune: tune}
+			if art != nil {
+				latent.palette = art.palette
+			}
+		}
+		due := now.Sub(bd.at) >= frame-2*time.Millisecond
+		if bd.canvas == nil || bd.art != art || bd.tint != tint || bd.fog != fog || bd.style != style || latent != nil && latent.tune != bd.latentTune || moved && due {
 			if bd.canvas == nil {
 				bd.canvas = ui.NewCanvas(cw, ch)
 			}
 			bd.art, bd.tint, bd.fog, bd.style, bd.at = art, tint, fog, style, now
-			bass := bd.level.group(0, 6)
+			if latent != nil {
+				bd.latentTune = latent.tune
+			}
+			if latent != nil && gpu && latent.tune.Layers != 1 {
+				// The mesh first, at half the window's size, which the
+				// scene's own pass reads, laying the grain over it.
+				mw, mh := int(r.W/2)+1, int(r.H/2)+1
+				if bd.latentMesh != nil {
+					if w, h := bd.latentMesh.Size(); w != mw || h != mh {
+						bd.latentMesh = nil
+					}
+				}
+				if bd.latentMesh == nil {
+					bd.latentMesh = ui.NewCanvas(mw, mh)
+				}
+				bd.latentMesh.Draw(p, func(cp *ui.Painter) {
+					drawLatentMesh(cp, ui.Rect{W: float32(mw), H: float32(mh)}, tint, latent)
+				})
+				latent.mesh = bd.latentMesh
+			}
 			bd.canvas.Draw(p, func(cp *ui.Painter) {
 				box := ui.Rect{W: float32(cw), H: float32(ch)}
-				if fog {
-					drawSceneDrops(cp, box, style, tint, float32(bd.drift), bass, bd.beat.uniform(), leaves)
+				if latent != nil {
+					drawLatent(cp, box, tint, latent)
+				} else if fog {
+					drawSceneDrops(cp, box, style, tint, float32(bd.drift), bass, drops, leaves, silk)
 				} else {
 					drawBackdrop(cp, box, art, tint)
 				}
@@ -195,14 +284,59 @@ func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color, opacity float
 				bd.before = nil
 			}
 		}
-		if fog && gpu {
-			// The stars, too fine for the canvas.
-			drawSceneOver(p, r, style, tint, float32(bd.drift), bd.level.group(0, 6), opacity, bd.beat.uniform(), leaves)
+		if fog && gpu && (scene.over != nil || scene.stars > 0) {
+			// Details too fine for the background canvas.
+			drawSceneOver(p, r, style, tint, float32(bd.drift), bass, opacity, drops, leaves)
 		}
 		if moved {
-			p.After(backdropFrame)
+			p.After(frame)
 		}
 	})
+}
+
+// silkFrame is how often the silk is painted while the pointer stirs it,
+// and silkWatch how often, lying still with the pointer over it, it looks
+// whether the pointer has moved.
+const (
+	silkFrame = time.Second / 60
+	silkWatch = time.Second / 8
+)
+
+// silkStir moves sp, the pointer as the silk feels it, on to now, the
+// silk filling r, and reports whether it stirs the silk still.
+func (a *app) silkStir(sp *silkPointer, now time.Time, r ui.Rect) bool {
+	dt := float32(now.Sub(sp.last).Seconds())
+	if sp.last.IsZero() || dt > 0.2 {
+		dt = 1.0 / 60
+	}
+	sp.last = now
+	x, y, in := silkPointerAt(a, r)
+	sp.aim(x, y, in)
+	sp.step(dt)
+	return sp.stirring()
+}
+
+// silkPointerAt returns where the pointer is over r, the silk, as the
+// silk's shader takes it, and whether it is over the window at all.
+// The pointer is asked of the screen, not of the view, which is built
+// again whenever an element following the pointer sees it move: it is
+// asked only as the silk is painted.
+var silkPointerAt = func(a *app, r ui.Rect) (x, y float32, in bool) {
+	if a.win == nil || r.W <= 0 || r.H <= 0 {
+		return 0, 0, false
+	}
+	cb := a.win.ContentBounds()
+	if cb.Width <= 0 || cb.Height <= 0 {
+		return 0, 0, false
+	}
+	at := npCursor()
+	fx := float32(at.X-cb.X) / float32(cb.Width)
+	fy := float32(at.Y-cb.Y) / float32(cb.Height)
+	if fx < 0 || fx > 1 || fy < 0 || fy > 1 {
+		return 0, 0, false
+	}
+	// The silk fills the window: shares of it are shares of r.
+	return (fx*r.W - r.W/2) / r.H, (r.H/2 - fy*r.H) / r.H, true
 }
 
 // step moves the drift and the pulse on to now, and reports whether

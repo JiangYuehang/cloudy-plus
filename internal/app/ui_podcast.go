@@ -34,8 +34,10 @@ type podcastData struct {
 	err         string
 	programs    []netease.Program
 	page        paged
-	subscribing bool // a subscription or its end is on its way
-	thenPlay    bool // its card's play button waits for it to load
+	counting    bool         // its numbers are on their way, anew
+	countedAt   time.Time    // when they last came
+	subscribing bool         // a subscription or its end is on its way
+	play        *playRequest // its card's play button waits for it to load
 }
 
 func (a *app) loadPodcast(id int64) {
@@ -47,7 +49,11 @@ func (a *app) loadPodcast(id int64) {
 	if !d.page.loaded {
 		a.loadPrograms(id)
 	}
-	if d.podcast != nil || d.loading {
+	if d.podcast != nil {
+		a.refreshPodcastCounts(d, id)
+		return
+	}
+	if d.loading {
 		return
 	}
 	d.loading, d.err = true, ""
@@ -56,10 +62,10 @@ func (a *app) loadPodcast(id int64) {
 		a.post(func() {
 			d.loading = false
 			if err != nil {
-				d.err, d.thenPlay = "播客加载失败", false
+				d.err, d.play = "播客加载失败", nil
 				return
 			}
-			d.podcast = pod
+			d.podcast, d.countedAt = pod, time.Now()
 			a.playLoaded(d)
 		})
 	}()
@@ -78,7 +84,7 @@ func (a *app) loadPrograms(id int64) {
 		a.post(func() {
 			d.page.loading = false
 			if err != nil {
-				d.page.err, d.thenPlay = "节目加载失败", false
+				d.page.err, d.play = "节目加载失败", nil
 				return
 			}
 			d.programs = append(d.programs, programs...)
@@ -118,14 +124,20 @@ func (a *app) playProgram(d *podcastData, i int) {
 func (a *app) playPodcast(id int64) {
 	a.loadPodcast(id)
 	d := a.podcasts[id]
-	d.thenPlay = true
+	req := a.requestPlay()
+	d.play = &req
 	a.playLoaded(d)
 }
 
-// playLoaded plays a podcast its card asked to play, once it can.
+// playLoaded plays a podcast its card asked to play, once it can, unless
+// the listener chose something else meanwhile.
 func (a *app) playLoaded(d *podcastData) {
-	if d.thenPlay && d.podcast != nil && d.page.loaded {
-		d.thenPlay = false
+	if d.play == nil || d.podcast == nil || !d.page.loaded {
+		return
+	}
+	req := *d.play
+	d.play = nil
+	if a.acceptPlay(req) {
 		a.playProgram(d, 0)
 	}
 }
@@ -192,7 +204,9 @@ func (a *app) podcastPage(c *ui.Context) {
 	a.scrollPage(c, func() {
 		ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 8, 0).Children(func() {
 			a.headCover(c, pod.PicURL)
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
+			info := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8)
+			a.loadedIn(info, 0)
+			info.Children(func() {
 				kind := "播客"
 				if pod.Category != "" {
 					kind += " · " + pod.Category
@@ -207,7 +221,8 @@ func (a *app) podcastPage(c *ui.Context) {
 					ui.Text(c, fmt.Sprintf("%d 期 · %s 人订阅", pod.ProgramCount, count(int(pod.SubCount))))
 				})
 				a.introLine(c, "播客简介", pod.Description, 0)
-				ui.Row(c).Gap(10).Margin(10, 0, 0, 0).Children(func() {
+				buttons, fit := a.headRow(c, a.pageWidth(c), a.pageWidth(c) < socialWide)
+				buttons.Children(func() {
 					if pillButton(c.Key("play"), iconPlay, "播放", p.accent, p.onAccent).Clicked() {
 						a.playProgram(d, 0)
 					}
@@ -218,6 +233,8 @@ func (a *app) podcastPage(c *ui.Context) {
 					if pillButton(c.Key("subscribe"), icon, label, p.hover.Over(p.bg), p.text).Clicked() {
 						a.toggleSubscribe(d)
 					}
+					a.commentPill(c, pod.CommentCount, fit)
+					a.sharePill(c, "播客", pod.Name, pod.URL(), pod.ShareCount, fit)
 				})
 			})
 		})

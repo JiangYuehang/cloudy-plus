@@ -14,6 +14,7 @@ import (
 	"netease-music-mygo/internal/download"
 	"netease-music-mygo/internal/lyrics"
 	"netease-music-mygo/internal/netease"
+	"netease-music-mygo/internal/player"
 )
 
 // Lyrics retain Unicode, translations and real timing in all three export formats.
@@ -111,7 +112,7 @@ func TestLyricDownloadOfflineAndCancel(t *testing.T) {
 	}
 	oldFetch, oldChoose := downloadLyricsOf, chooseLyricPath
 	defer func() { downloadLyricsOf, chooseLyricPath = oldFetch, oldChoose }()
-	downloadLyricsOf = func(int64) (string, string, string, error) { return "", "", "", errors.New("offline") }
+	downloadLyricsOf = func(int64) (netease.LyricTexts, error) { return netease.LyricTexts{}, errors.New("offline") }
 	called := 0
 	chooseLyricPath = func(opts mygo.SaveDialogOptions) (string, error) { called++; return "", nil }
 	r := lyricDownloadRequest{song: song, format: "txt", folder: dir}
@@ -126,7 +127,7 @@ func TestLyricDownloadOfflineAndCancel(t *testing.T) {
 	if _, err := r.save(); err == nil || called != 1 {
 		t.Fatal("network failure opened the save dialog")
 	}
-	downloadLyricsOf = func(int64) (string, string, string, error) { return "", "", "", nil }
+	downloadLyricsOf = func(int64) (netease.LyricTexts, error) { return netease.LyricTexts{}, nil }
 	if _, err := r.save(); err == nil || called != 1 {
 		t.Fatal("missing lyrics opened the save dialog")
 	}
@@ -193,7 +194,7 @@ func TestLyricDownloadMenuOptions(t *testing.T) {
 				}
 			}
 			if tc.format == "srt" {
-				if err := chooseItem(tt, "歌词文件格式", "SRT"); err != nil {
+				if err := tt.Click("SRT"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -289,7 +290,7 @@ func TestLyricDownloadConditionalOptions(t *testing.T) {
 	song := netease.Track{ID: 7, Name: "song"}
 	a.openLyricDownload(song)
 	tt := ui.NewTester(func(c *ui.Context) { a.pal = paletteFor(c.Theme()); a.motion = motionOff; a.lyricDownloadDialog(c) }, 480, 560)
-	if err := chooseItem(tt, "歌词文件格式", "SRT"); err != nil {
+	if err := tt.Click("SRT"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -473,7 +474,7 @@ func TestLyricDownloadDuringResize(t *testing.T) {
 		tt.Advance(60 * time.Millisecond)
 	}
 	tt.Advance(time.Second)
-	if err := chooseItem(tt, "歌词文件格式", "SRT"); err != nil {
+	if err := tt.Click("SRT"); err != nil {
 		t.Fatal(err)
 	}
 	old := chooseLyricFolder
@@ -490,5 +491,40 @@ func TestLyricDownloadDuringResize(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("save button did not reach the folder picker after resizing")
+	}
+}
+
+// Lyrics the listener chose for a song are what is saved of it, as it plays
+// or not (#140).
+func TestDownloadOwnLyrics(t *testing.T) {
+	a := newTestApp()
+	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
+	own, of := player.OwnLyrics, downloadLyricsOf
+	defer func() { player.OwnLyrics, downloadLyricsOf = own, of }()
+	a.useOwnLyrics()
+	downloadLyricsOf = func(int64) (netease.LyricTexts, error) {
+		return netease.LyricTexts{LRC: "[00:01]server"}, nil
+	}
+	song := netease.Track{ID: 7, Name: "sample"}
+	load := func() string {
+		t.Helper()
+		lines, err := a.lyricDownloadRequest(song, "lrc", false).load()
+		if err != nil || len(lines) != 1 {
+			t.Fatalf("lines %+v, %v", lines, err)
+		}
+		return lines[0].Text
+	}
+	if got := load(); got != "server" {
+		t.Fatalf("saves %q", got)
+	}
+	chosen := filepath.Join(t.TempDir(), "own.lrc")
+	if err := os.WriteFile(chosen, []byte("[00:01]own"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := keepOwnLyrics(a.ownLyricsDir(), song, chosen); !ok {
+		t.Fatal(msg)
+	}
+	if got := load(); got != "own" {
+		t.Fatalf("saves %q, not the listener's own", got)
 	}
 }

@@ -9,8 +9,9 @@ import (
 	"netease-music-mygo/internal/player"
 )
 
-// Shuffling a list starts from any of its songs that play, not always the
-// first, and never from one that does not.
+// Shuffling a list starts from any of its songs, not always the first.
+// This build lets the player try a song NetEase says it will not serve,
+// as the fallback sites may serve it: the taken-down one can be a start.
 func TestShuffleStartsAnywhere(t *testing.T) {
 	tracks := make([]netease.Track, 20)
 	for i := range tracks {
@@ -20,8 +21,8 @@ func TestShuffleStartsAnywhere(t *testing.T) {
 	starts := map[int]bool{}
 	for range 200 {
 		at := randomPlayable(tracks)
-		if at == 0 {
-			t.Fatal("started from a song that does not play")
+		if at < 0 || at >= len(tracks) {
+			t.Fatalf("start %d out of range", at)
 		}
 		starts[at] = true
 	}

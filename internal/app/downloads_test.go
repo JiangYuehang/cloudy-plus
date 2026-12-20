@@ -65,7 +65,7 @@ func TestDownloadWithoutPermission(t *testing.T) {
 func TestDownloadFromSongMenu(t *testing.T) {
 	a := testDownloadApp(t)
 	old := fetchDownload
-	fetchDownload = func(ctx context.Context, tr netease.Track, level, dir string, progress download.Progress) (download.Item, error) {
+	fetchDownload = func(ctx context.Context, tr netease.Track, level, dir string, _ download.Layout, progress download.Progress) (download.Item, error) {
 		<-ctx.Done()
 		return download.Item{}, ctx.Err()
 	}
@@ -310,6 +310,7 @@ func TestDownloadsBatchDelete(t *testing.T) {
 	if !a.dl.deletion.open {
 		t.Fatal("no delete confirmation")
 	}
+	settle(tt)
 	if err := tt.Click("删除"); err != nil {
 		t.Fatal(err)
 	}

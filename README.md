@@ -1,119 +1,238 @@
-# Cloudy（个人修改版）
+<div align="center">
 
-> 基于 [nya-owo/cloudy](https://github.com/nya-owo/cloudy) 的个人修改版。
-> **非官方项目，仅供学习与技术交流，请勿用于商业用途。**
+<img src="resources/icon.png" width="128" alt="Cloudy 图标">
 
-原项目是一个用 Go + MyGo 写的原生 Windows 网易云音乐客户端，不依赖 Electron / WebView，
-体积小、内存占用低。这个仓库是我在自己的机器上折腾出来的版本，做了一些功能上的增删。
+# Cloudy
 
-**软件的绝大部分工作来自原作者，如果你喜欢它，请给[原项目](https://github.com/nya-owo/cloudy)点 Star。**
+**原生、轻量的第三方网易云音乐桌面客户端**
 
----
+[![最新版本](https://img.shields.io/github/v/release/nya-owo/cloudy?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=e0606a)](https://github.com/nya-owo/cloudy/releases/latest)
+[![下载量](https://img.shields.io/github/downloads/nya-owo/cloudy/total?label=%E4%B8%8B%E8%BD%BD&color=e0606a)](https://github.com/nya-owo/cloudy/releases)
+[![Stars](https://img.shields.io/github/stars/nya-owo/cloudy?label=Stars&color=e0606a)](https://github.com/nya-owo/cloudy/stargazers)
+![平台](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-555)
+[![许可证](https://img.shields.io/badge/license-AGPL--3.0-555)](LICENSE)
+[![QQ 交流群](https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-573579446-12b7f5)](#交流与反馈)
 
-## 这个仓库是什么
+[下载](#下载) · [界面一览](#界面一览) · [功能](#功能) · [交流与反馈](#交流与反馈) · [构建](#构建) · [更新日志](CHANGELOG.md)
 
-- 是 [nya-owo/cloudy](https://github.com/nya-owo/cloudy) v1.3.2 的 fork
-- 是**个人维护的非官方修改版**，不代表原作者，也未获其背书
-- 只提供源码，不提供可执行文件下载
-- 不保证稳定，不提供技术支持，不承诺跟进上游更新
+<img src="docs/media/demo-nowplaying.webp" width="860" alt="正在播放页：丝绸背景随封面变色，歌词逐字点亮">
 
----
+<sub><a href="https://github.com/nya-owo/cloudy/raw/main/docs/media/demo.mp4">下载 24 秒演示视频</a>（无声，7.5 MB）</sub>
 
-## 相对原版的修改
+</div>
 
-### 搜索
+Cloudy 由 nya 维护，基于 [egoist/mygo-cloudmusic](https://github.com/egoist/mygo-cloudmusic) 修改，用 Go 和 [MyGo](https://github.com/egoist/mygo) 编写。界面全部由应用自己绘制，不用 WebView，Windows 安装包约 28 MB。
 
-- 搜索页「单曲」结果替换为 **QQ 音乐**，每源 8 条
-- 只保留 FLAC（播放器只识别 FLAC / MP3）
-- 接口限流时给出明确提示，而不是空白列表
+本项目与网易云音乐官方无关，音乐版权归各权利人所有。
 
-### 播放
+## 界面一览
 
-- 网易云拒绝播放的歌曲（VIP / 无版权）增加两级兜底：
-  1. 按网易云歌曲 ID 从公开 Meting 接口获取播放地址
-  2. 失败则按「歌名 + 歌手」在 QQ 音乐查找同一首
-- 移除界面层对不可播歌曲的点击拦截，使上述兜底能够触发
+### 封面的颜色，铺满整个播放页
 
-### 歌词
+播放页背景会从当前封面取色，换一首歌就换一种气氛。
 
-- 英文歌曲自动匹配网易云译文，双语显示
-- 译文歌词字号统一为原文的 80%
+<img src="docs/media/cover-colors.jpg" alt="六首歌的播放页，背景各自取自封面">
 
-### 界面精简
+背景共有十种，静态、烟雾、丝绸和隐现跟着封面变色，其余默认用自己的配色，也可以打开「颜色跟随封面」。丝绸会被鼠标搅动，低音来时颜色微微起伏；波纹是夏日泳池，鼓点一响荡开一圈水纹；隐现是封面色的流光上浮着一层方格像素，鼓点来时流得更快。
 
-- 移除首页「官方榜单」「推荐歌单」
-- 移除播客相关入口（侧边栏、我的页、搜索分类、右键菜单、设置分组）
-- 移除「计入网易云听歌记录」设置项
-- 移除反馈页的邮件发送入口
+<img src="docs/media/backdrops.jpg" alt="九种播放页背景">
 
-### 其他
+### 首页是一本可以翻页的台历
 
-- 关闭程序内更新检查，避免覆盖本地修改
+每日推荐、风格推荐、私人雷达、私人 FM、听歌周报各占一页。把卡片往上拉，或点右侧的书签，纸页会朝你翻起。
 
----
+<img src="docs/media/demo-calendar.webp" alt="首页台历翻页">
 
-## 已知限制
+### 液态玻璃
 
-- QQ 音乐接口单次最多返回 20 条，去掉无 FLAC 的曲目后通常剩 16–18 首
-- 依赖的第三方接口随时可能失效，作者没有义务修复
-- 只在 Windows 上验证过，其他平台未测试
-- 播客的页面代码仍在二进制中，只是入口被移除
+播放栏、菜单、弹窗和设置都可以用玻璃材质，透明度和折射强度可调，也能按位置分别选液态玻璃或毛玻璃。
 
----
+<img src="docs/media/demo-glass.webp" alt="列表从玻璃播放栏下滚过">
+
+### 「律动」视图
+
+有流光、云阶、倾诉三种歌词效果：云阶把一句错落地分行弹出，倾诉拆成几行大字，唱到的字逐渐放大。还能让每个字唱到时迸出火花。
+
+<img src="docs/media/demo-flow.webp" alt="律动歌词">
+
+### 听得见，也看得见
+
+「分析」页实时显示立体声频谱、频谱瀑布、响度（LUFS）、峰值、速度（BPM）和调性。
+
+<img src="docs/media/demo-analysis.webp" alt="歌曲分析页">
+
+### 设置
+
+每一行只有名称和一个控件，说明在鼠标停在名称上时才出现，左上角可以搜索。
+
+<img src="docs/media/settings.jpg" alt="播放页设置：选择背景">
+
+## 功能
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**听歌**
+
+- 逐字歌词，原文、意译、音译随时切换
+- 桌面歌词：横排或竖排，五种样式，配色、字体可选，可锁定，全屏时也能显示
+- 迷你窗口：置顶小窗，能切歌、拖进度、调音量
+- 音效：原声、流行、摇滚、爵士、古典、电子等 9 种预设，10 段均衡器，8D / 360° 环绕，低音、声场、人声、混响可调
+- 智能音效按曲风调音，情绪调音按歌曲情绪和歌词调音
+- 音量均衡、无缝播放和淡入淡出
+- 听歌识曲（Windows）：听电脑正在播放的声音认歌，从听到的位置接着放
+- 支持标准到 Hi-Res、超清母带音质，边下边播
+
+</td>
+<td width="50%" valign="top">
+
+**发现与管理**
+
+- 风格漫游：语种、心情、场景、曲风可以叠加
+- 私人 FM、心动模式、历史日推、听歌周报
+- 云盘：上传、删除、读取你上传的歌词
+- 下载：按歌手、专辑分文件夹，自定义文件名，写入标签、封面和歌词
+- 本地音乐：MP3、FLAC、M4A、WAV、AIFF、WMA、DSD
+- 私信、评论、歌曲百科
+- 歌单、专辑、搜索结果里批量操作
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**界面与动效**
+
+- 面板从按钮里长出来，关闭时收回去
+- 封面在卡片和详情页之间飞入飞出
+- 深浅色切换时，新主题从按钮处以圆形扩散开
+- 主题色自选，也可跟随系统或封面
+- 侧栏可以排序、隐藏
+- 省电模式，一键关掉玻璃、微光和动态背景
+
+</td>
+<td valign="top">
+
+**好用的小事**
+
+- 任务栏缩略图：封面和播放按钮（Windows）
+- 全局快捷键，每一项都能自己录制
+- 单实例，开机启动，托盘常驻
+- 后台静默时回收内存
+- 触屏（实验性，仅 Windows）
+- 应用内更新，可选镜像源
+- AI 控制：Claude Code、Codex 可通过 [cloudy-dev MCP](mcp/README.md) 操作 Cloudy
+
+</td>
+</tr>
+</table>
+
+<details>
+<summary><b>继承自原项目的功能</b></summary>
+
+- 扫码登录，登录态保存在系统凭据存储中
+- 每日推荐、推荐歌单、排行榜、我的歌单
+- 搜索单曲、歌手、专辑、歌单、用户与播客，输入时显示搜索建议
+- 歌手页、专辑页与用户页
+- 播客：浏览、收听、订阅；可在本机把节目转写成字幕（Qwen3-ASR）
+- 退出后再打开，从上次的播放队列与进度继续
+- 听过的歌曲缓存在本机，再次播放无需等待
+- 浅色 / 深色 / 跟随系统
+
+</details>
+
+## 下载
+
+到 [Releases](https://github.com/nya-owo/cloudy/releases/latest) 下载，安装包排在文件列表最前面。amd64 是 x64 / Intel，arm64 是 ARM64 / Apple 芯片。
+
+| 系统 | 文件 | 状态 |
+|---|---|---|
+| Windows | `Cloudy-<版本>-<架构>-windows-setup.exe` | |
+| macOS 13.0+ | `Cloudy-<版本>-<架构>-macos.dmg` | 实验性 |
+| Linux | `Cloudy-<版本>-<架构>-linux.deb` | 实验性 |
+
+<details>
+<summary><b>Windows</b>：安装时提示「已保护你的电脑」怎么办</summary>
+
+安装包没有代码签名，Windows 可能拦截。点「更多信息」，再选「仍要运行」。
+
+</details>
+
+<details>
+<summary><b>macOS</b>：首次打开提示「已损坏」怎么办</summary>
+
+下载对应架构的 `.dmg` 并拖入「应用程序」。安装包没有经过 Apple 签名和公证，首次打开若提示“已损坏，无法打开”，在终端执行一次：
+
+```bash
+xattr -cr /Applications/Cloudy.app
+```
+
+也可以用一行命令安装最新版，这样装的不会被拦：
+
+```bash
+curl -fsSL https://github.com/nya-owo/cloudy/releases/latest/download/install.sh | sh
+```
+
+未签名的 macOS 构建会把登录态保存在用户数据目录的私有文件（`0600`）中，避免自动更新后反复弹出钥匙串密码或丢失登录。
+
+</details>
+
+<details>
+<summary><b>Linux</b>：安装方式与已知限制</summary>
+
+推荐用上面同一行命令安装，装在 `~/.local` 里，不需要 root，之后能在软件里自动更新。Debian / Ubuntu 也可以用 `sudo apt install ./Cloudy-*-linux.deb` 安装 `.deb`，但这样装的版本不能自动更新。需要 GTK 3；声音走 PulseAudio / PipeWire，没有时用 ALSA。登录态存在系统钥匙串，没有钥匙串服务时改存私有文件。
+
+还没有在真机上充分测试，以下功能暂不可用或受限：
+
+- 桌面歌词锁定后鼠标不能穿透
+- Wayland 下窗口位置记不住，全局快捷键要经系统授权
+- 没有任务栏缩略图和缩略图按钮
+- 不能选择音频输出设备
+- 本地音乐文件夹不会自动刷新
+
+反馈时请写上发行版和桌面环境（GNOME / KDE…，X11 还是 Wayland）。
+
+</details>
+
+## 交流与反馈
+
+- **QQ 交流群：573579446**，聊使用、问题和新功能
+- 遇到 bug 或有功能建议，欢迎到 [Issues](https://github.com/nya-owo/cloudy/issues) 反馈
 
 ## 构建
 
-需要 Go 1.27 或更高版本。
+需要 Go 1.27+。
 
 ```bash
-go mod download
-go tool mygo build
+go tool mygo dev     # 开发模式运行
+go tool mygo build   # 打包到 build/
+go test -timeout 45m ./...  # 运行测试（internal/app 超过默认的 10 分钟）
+go run ./scripts/testshard       # 只跑 internal/app，分 8 个进程同时跑
 ```
 
-产物在 `build/windows-amd64/Cloudy.exe`。
+## 支持 Cloudy
 
-首次构建会下载 MyGo 工具链依赖；国内网络建议设置：
+- [爱发电](https://ifdian.net/a/nya12138)
+- [微信、支付宝](docs/sponsor.md)
 
-```bash
-export GOPROXY=https://goproxy.cn,direct
-```
+## 贡献者
 
----
+<a href="https://github.com/nya-owo/cloudy/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=nya-owo/cloudy" alt="贡献者">
+</a>
+
+Cloudy 由 **nya-owo** 开发并维护，同时借助 AI 编程助手 **Claude**（Anthropic）和 **OpenAI Codex** 协助完成开发工作。感谢每一位提 PR、提 Issue 的朋友。
 
 ## 致谢
 
-这个仓库的一切基础工作都属于以下项目：
-
-| 项目 | 作者 | 说明 |
-|---|---|---|
-| [nya-owo/cloudy](https://github.com/nya-owo/cloudy) | nya-owo | 本仓库直接修改自它 |
-| [egoist/mygo-cloudmusic](https://github.com/egoist/mygo-cloudmusic) | egoist | cloudy 的上游，已停止维护 |
-| [egoist/mygo](https://github.com/egoist/mygo) | egoist | 原生 UI 框架 |
-
-也感谢原项目使用的各类开源工具与公开接口。
-
----
-
-## 免责声明
-
-1. **仅供学习**：本仓库用于学习 Go 语言、桌面 UI 开发与网络协议分析，
-   不得用于商业用途，不得用于盈利、引流、售卖等行为。
-2. **非官方**：本项目与原作者、网易云音乐、腾讯音乐娱乐集团均无关联，
-   未获任何授权或认可。
-3. **无担保**：代码按「现状」提供，不附带任何明示或默示担保。
-4. **风险自负**：使用本代码可能违反某些平台的服务条款，可能导致账号受限或数据丢失，
-   一切后果由使用者自行承担。
-5. **不提供内容**：本仓库不包含、不托管、不分发任何音乐文件，
-   所有内容来自用户本机与公开网络接口。
-6. **接口失效**：第三方接口可能随时变更、限流或关闭，作者不保证功能长期可用。
-7. **权利归属**：所有音乐、歌词、封面、商标归其各自权利人所有，本项目不主张任何相关权利。
-8. **侵权处理**：若权利人认为本仓库侵犯其权益，请通过 Issue 联系，
-   核实后将立即删除相关代码或整个仓库。
-
----
+- [egoist/mygo-cloudmusic](https://github.com/egoist/mygo-cloudmusic)：本项目修改自它，原作者 egoist
+- [MyGo](https://github.com/egoist/mygo)：原生 UI 与应用框架
+- [Lucide](https://lucide.dev)：部分图标（ISC 许可）
+- [NeteaseCloudMusicApi](https://github.com/Binaryify/NeteaseCloudMusicApi)：eapi 加密与登录流程的参考
+- [folia-major](https://github.com/chthollyphile/folia-major)：歌词动画效果的参考
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 与 [Silero VAD](https://github.com/snakers4/silero-vad)：本机语音识别
 
 ## 许可证
 
-沿用上游的 **GNU Affero General Public License v3.0**，全文见 [LICENSE](LICENSE)。
-
-分发本项目的修改版时，必须保留原作者版权声明，并同样以 AGPL-3.0 开源。
+[AGPL-3.0](LICENSE)

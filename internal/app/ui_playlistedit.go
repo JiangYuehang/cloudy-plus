@@ -34,11 +34,14 @@ type nameDialog struct {
 	busy   bool            // NetEase is making the playlist
 }
 
-// deleteDialog asks whether to delete one of the listener's playlists.
+// deleteDialog asks whether to delete a playlist or remove songs from it.
 type deleteDialog struct {
-	open bool
-	id   int64
-	name string
+	open  bool
+	id    int64
+	name  string
+	songs []int64
+	gen   int
+	busy  bool
 }
 
 // editable returns the listener's playlist id if they may edit its songs
@@ -108,6 +111,14 @@ func (a *app) toggleSaved(pl netease.Playlist) {
 // -1.
 func (a *app) setSaved(pl netease.Playlist, save bool, at int) int {
 	if loaded := a.playlists[pl.ID]; loaded != nil {
+		// Counted in among those who saved it, or out.
+		if a.isSaved(loaded) != save {
+			if save {
+				loaded.SubscribedCount++
+			} else if loaded.SubscribedCount > 0 {
+				loaded.SubscribedCount--
+			}
+		}
 		loaded.Subscribed = save
 	}
 	// A new slice, not shifting the one the sidebar may be listing.
@@ -127,8 +138,9 @@ func (a *app) setSaved(pl netease.Playlist, save bool, at int) int {
 
 // loadMine loads the playlists the listener uid made and saved.
 func (a *app) loadMine(uid int64) {
+	fetch := fetchPersonalPlaylists
 	go func() {
-		made, saved, err := netease.UserPlaylists(uid)
+		made, saved, err := fetch(uid)
 		a.post(func() {
 			if err == nil && a.profile != nil && a.profile.UserID == uid {
 				a.mine, a.saved = made, saved
@@ -204,32 +216,41 @@ func (a *app) submitName() {
 	}
 	d.busy = true
 	add, addAll := d.add, d.addAll
+	gen := a.accountGen
 	go func() {
 		pl, err := createPlaylist(name)
-		a.post(func() {
-			a.naming.busy = false
-			if err != nil {
-				a.toast = "创建歌单失败，请稍后再试"
-				return
-			}
-			a.naming.open = false
-			// Under the liked songs, as NetEase lists the newest.
-			at := 0
-			if len(a.mine) > 0 && a.mine[0].SpecialType == 5 {
-				at = 1
-			}
-			a.mine = slices.Insert(a.mine, at, *pl)
-			pl.Tracks = nil
-			a.playlists[pl.ID] = pl
-			a.open(route{page: pagePlaylist, id: pl.ID})
-			if add != nil {
-				a.addTo(pl.ID, add)
-			}
-			if len(addAll) > 0 {
-				a.addAllTo(pl.ID, addAll)
-			}
-		})
+		a.post(func() { a.playlistCreated(gen, pl, err, add, addAll) })
 	}()
+}
+
+// playlistCreated shows a playlist just made, and adds the songs it was made
+// for, unless another login took the place of the one that made it.
+func (a *app) playlistCreated(gen int, pl *netease.Playlist, err error, add *netease.Track, addAll []netease.Track) {
+	a.naming.busy = false
+	if gen != a.accountGen {
+		a.naming.open = false
+		return
+	}
+	if err != nil {
+		a.toast = "创建歌单失败，请稍后再试"
+		return
+	}
+	a.naming.open = false
+	// Under the liked songs, as NetEase lists the newest.
+	at := 0
+	if len(a.mine) > 0 && a.mine[0].SpecialType == 5 {
+		at = 1
+	}
+	a.mine = slices.Insert(a.mine, at, *pl)
+	pl.Tracks = nil
+	a.playlists[pl.ID] = pl
+	a.open(route{page: pagePlaylist, id: pl.ID})
+	if add != nil {
+		a.addTo(pl.ID, add)
+	}
+	if len(addAll) > 0 {
+		a.addAllTo(pl.ID, addAll)
+	}
 }
 
 // confirmDelete asks whether to delete the listener's playlist pl.
@@ -353,7 +374,7 @@ func (a *app) addAllMenu(b ui.Element, onDark bool, tracks []netease.Track) {
 	for i := range a.mine {
 		if pl := &a.mine[i]; pl.SpecialType != 5 {
 			id := pl.ID
-			to = append(to, menuAction{label: pl.Name, icon: iconNote, do: func() { a.addAllTo(id, tracks) }})
+			to = append(to, menuAction{label: pl.Name, icon: iconNote, pictured: true, cover: pl.Cover(), key: menuPlaylist(id), do: func() { a.addAllTo(id, tracks) }})
 		}
 	}
 	groups := [][]menuAction{{{label: "新建歌单…", icon: iconPlus, do: func() { a.newPlaylistOf(tracks) }}}}
@@ -393,6 +414,45 @@ func (a *app) removeFrom(pid int64, tr *netease.Track) {
 	}()
 }
 
+// postPlaylistRemoval hands the result back to the view; headless tests
+// take the callback themselves.
+var postPlaylistRemoval = (*app).post
+
+// removeChosen removes all the songs named in the dialog in one request.
+func (a *app) removeChosen() {
+	d := &a.deleting
+	id, ids, gen := d.id, d.songs, d.gen
+	d.busy = true
+	remove, post := removeFromPlaylist, postPlaylistRemoval
+	go func() {
+		err := remove(id, ids...)
+		post(a, func() {
+			if gen != a.accountGen {
+				return
+			}
+			d.busy = false
+			if err != nil {
+				a.toast = "移除失败，请稍后再试"
+				return
+			}
+			d.open = false
+			if pl := a.playlists[id]; pl != nil {
+				removed := make(map[int64]bool, len(ids))
+				for _, song := range ids {
+					removed[song] = true
+				}
+				// A new list: the player may be playing the old one.
+				pl.Tracks = slices.DeleteFunc(slices.Clone(pl.Tracks), func(t netease.Track) bool { return removed[t.ID] })
+			}
+			if a.batchActive(id) {
+				a.cancelBatch()
+			}
+			a.say("playlist-remove", fmt.Sprintf("已从歌单移除 %d 首", len(ids)))
+			a.loadMine(a.profile.UserID)
+		})
+	}()
+}
+
 // playlistActions are the actions of a song's menu that put it in the
 // listener's playlists, or take it out of pid, the one it is listed in, if
 // set.
@@ -403,7 +463,7 @@ func (a *app) playlistActions(tr *netease.Track, pid int64) []menuAction {
 	var to []menuAction
 	for i := range a.mine {
 		if pl := &a.mine[i]; pl.SpecialType != 5 && pl.ID != pid {
-			to = append(to, menuAction{label: pl.Name, icon: iconNote, do: func() { a.addTo(pl.ID, tr) }})
+			to = append(to, menuAction{label: pl.Name, icon: iconNote, pictured: true, cover: pl.Cover(), key: menuPlaylist(pl.ID), do: func() { a.addTo(pl.ID, tr) }})
 		}
 	}
 	sub := [][]menuAction{{{label: "新建歌单…", icon: iconPlus, do: func() { a.newPlaylist(tr) }}}}
@@ -423,7 +483,7 @@ func (a *app) playlistNameDialog(c *ui.Context) {
 	p := a.pal
 	d := &a.naming
 	a.dialog(c, "playlist-name", 0.35, &d.open, func(panel ui.Element) {
-		a.pane(panel, 26, false)
+		a.dialogPane(panel, 26, false)
 		panel.Width(400).TextColor(a.inkOn(false).text)
 		title, action := "新建歌单", "创建"
 		if d.rename != 0 {
@@ -451,30 +511,57 @@ func (a *app) playlistNameDialog(c *ui.Context) {
 	})
 }
 
-// deletePlaylistDialog asks whether to delete a playlist, which can't be
-// undone.
+// deletePlaylistDialog asks before a playlist or its songs are removed.
 func (a *app) deletePlaylistDialog(c *ui.Context) {
 	d := &a.deleting
-	a.dialog(c, "playlist-delete", 0.35, &d.open, func(panel ui.Element) {
-		a.pane(panel, 26, false)
+	removing := len(d.songs) > 0
+	if removing && d.gen != a.accountGen {
+		d.open, d.busy = false, false
+	}
+	open := d.open
+	a.dialog(c, "playlist-delete", 0.35, &open, func(panel ui.Element) {
+		a.dialogPane(panel, 26, false)
 		ink := a.inkOn(false)
-		panel.Width(400).TextColor(ink.text)
-		dialogHeader(c, ink, "删除歌单", "确定删除歌单“"+d.name+"”吗？删除后无法恢复。", func() { d.open = false })
-		dialogFooter(c, func() {
-			if settingButton(c.Key("cancel"), ink, "取消", nil, false, false).Clicked() {
+		width := float32(400)
+		title, body, label := "删除歌单", "确定删除歌单“"+d.name+"”吗？删除后无法恢复。", "删除"
+		if removing {
+			width = 420
+			title, body, label = "从歌单移除", fmt.Sprintf("确定从歌单移除选中的 %d 首吗？", len(d.songs)), "确认移除"
+		}
+		if d.busy {
+			label = "正在移除…"
+		}
+		panel.Width(width).TextColor(ink.text)
+		dialogHeader(c, ink, title, body, func() {
+			if !d.busy {
 				d.open = false
 			}
-			if dangerButton(c.Key("ok"), "删除", iconTrash, false).Clicked() {
-				a.deleteChosen()
+		})
+		dialogFooter(c, func() {
+			if settingButton(c.Key("cancel"), ink, "取消", nil, d.busy, false).Clicked() {
+				d.open = false
+			}
+			if dangerButton(c.Key("ok"), label, iconTrash, !d.open || d.busy).Clicked() {
+				if removing {
+					a.removeChosen()
+				} else {
+					a.deleteChosen()
+				}
 			}
 		})
 	})
+	if !open && !d.busy {
+		d.open = false
+	}
 }
 
 // playlistMenu is what can be done with a playlist of the listener's.
 func (a *app) playlistMenu(pl *netease.Playlist) [][]menuAction {
+	look := append([]menuAction{{label: "重命名…", icon: iconRename, do: func() { a.startRename(pl) }}},
+		a.ownCoverActions(ownPlaylistKey(pl.ID), "")...)
 	return [][]menuAction{
-		{{label: "重命名…", do: func() { a.startRename(pl) }}},
-		{{label: "删除歌单…", do: func() { a.confirmDelete(pl) }}},
+		look,
+		{a.shareAction(pl)},
+		{{label: "删除歌单…", icon: iconTrash, danger: true, do: func() { a.confirmDelete(pl) }}},
 	}
 }

@@ -64,7 +64,7 @@ func lastStretch(plays []netease.Play, now time.Time) (songs []netease.Track, la
 		if i > 0 && (p.Device != plays[0].Device || plays[i-1].At.Sub(p.At) > 30*time.Minute) || len(songs) == 50 {
 			break
 		}
-		if !p.Track.Playable() || seen[p.Track.ID] {
+		if !tryable(&p.Track) || seen[p.Track.ID] {
 			continue
 		}
 		seen[p.Track.ID] = true

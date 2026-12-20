@@ -25,6 +25,7 @@ const (
 
 // pageShimmer is the shimmer of the pages, on their background.
 func (a *app) pageShimmer(c *ui.Context) shimmer {
+	a.sawSkeleton()
 	s := shimmer{base: ui.RGBA(0, 0, 0, 0.06), sheen: ui.RGBA(0, 0, 0, 0.022)}
 	if a.pal.dark {
 		s.base, s.sheen = white.Alpha(0.07), white.Alpha(0.13)
@@ -97,9 +98,23 @@ func boneWidth(i int) float32 { return boneWidths[i%len(boneWidths)] }
 func (a *app) homeSkeleton(c *ui.Context, s shimmer) {
 	s.bone(c.Key("daily"), dailyRadius).Height(dailyHeight).Margin(0, 0, deckPeek+deckBoard, 0)
 	cards := a.columns(c, 168)
-	if a.profile != nil {
-		a.section(c, "今日为你推荐")
-		a.playlistCardsSkeleton(c.Key("rec"), s, cards, 168, false)
+	// In the order of the page to come, those it hides left out (#228).
+	for _, id := range a.settings.homeOrder() {
+		if !a.settings.homeOn(id) {
+			continue
+		}
+		switch id {
+		case "daily":
+			if a.profile != nil {
+				a.section(c, "今日为你推荐")
+				a.playlistCardsSkeleton(c.Key("rec"), s, cards, 168, false)
+			}
+		case "charts":
+			a.section(c, "官方榜单")
+			a.chartCardsSkeleton(c, s)
+		case "playlists":
+			a.recommendedPlaylists(c)
+		}
 	}
 }
 
@@ -142,11 +157,16 @@ func (a *app) playlistCardsSkeleton(c *ui.Context, s shimmer, n int, min float32
 // trackSkeleton is trackRows while its tracks load: rows of blocks under
 // the header, which may hold blocks of its own.
 func (a *app) trackSkeleton(c *ui.Context, s shimmer, covers bool, header func(c *ui.Context)) {
-	w, h := c.Size()
-	wide := w-a.sideWidth(w) > 820
+	_, h := c.Size()
+	wide := a.pageWidth(c) > 820
 	top, bottom := a.insets(c)
 	a.underTop, a.underBottom = false, true
-	ui.Column(c.Key("skeleton")).Grow(1).Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12).Children(func() {
+	sk := ui.Column(c.Key("skeleton")).Grow(1).Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)
+	if a.motion != motionOff {
+		// It fades as the content comes in over it, rather than go at once.
+		sk.Transition(ui.ElementTransition{Animation: &motionLeave, Exit: &ui.Motion{}})
+	}
+	sk.Children(func() {
 		a.startMark(c)
 		header(c)
 		for i := range max(8, int(h/54)) {

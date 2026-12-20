@@ -35,6 +35,7 @@ func TestAccountMenu(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyDown)
 	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyDown)
 	tt.Frame()
 	if !tt.Focused("退出登录…") {
 		t.Fatal("Down did not move to signing out")
@@ -69,6 +70,7 @@ func TestAccountMenuOpensOwnPage(t *testing.T) {
 	tt.Frame()
 	tt.Click("小明")
 	tt.Frame()
+	tt.Advance(time.Second)
 	if err := tt.Click("我的主页"); err != nil {
 		t.Fatal(err)
 	}

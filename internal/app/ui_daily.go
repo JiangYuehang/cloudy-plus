@@ -37,8 +37,9 @@ func (a *app) dailyArt(c *ui.Context, now time.Time, size float32) {
 	})
 }
 
-// dailyCard leads the home page: the day's songs, in the colors of their
-// first cover, the day's date set huge and faint behind them. The first
+// dailyCard leads the home page: the day's songs, in the page's colors
+// (deckColors), their first cover's glowing behind its record, the day's
+// date set huge and faint behind them. The first
 // cover is a sleeve with its record peeking out, the next two behind it;
 // on wide pages the first picks are listed between. Under the pointer the
 // covers fan and the record slides out, turning; while the day's songs
@@ -60,13 +61,13 @@ func (a *app) dailyCard(c *ui.Context, now time.Time, back bool) {
 	ours, playing := a.dailyPlaying()
 
 	// The cover's colors, eased in as it loads.
-	deep, rich, glow := dailyColors(art)
+	deep, rich, glow := deckColors(art, a.pageTone())
 	fade := ui.Animation{Duration: 600 * time.Millisecond}
 	deep, rich, glow = card.AnimateColor("deep", deep, fade), card.AnimateColor("rich", rich, fade), card.AnimateColor("glow", glow, fade)
 	card.Background(deep)
 	lift := card.AnimateTo("lift", b2f(hovered), ui.Snappy)
 	if a.deckFlat(deckDaily) {
-		card.Shadow(0, 14+8*lift, 34+12*lift, -14, a.pal.cardShade)
+		a.deckCardShadow(card, lift)
 	}
 	// A sheen sweeps across once as the pointer comes in.
 	sweep := float32(0)
@@ -250,14 +251,14 @@ func drawDailyBackdrop(p *ui.Painter, r ui.Rect, blurred *ui.Bitmap, deep, rich,
 			{Color: deep, At: 0.1}, {Color: rich, At: 0.85}, {Color: rich.Mix(deep, 0.3), At: 1},
 		}}, 0)
 		if blurred != nil {
-			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: white.Alpha(0.28)})
+			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: white.Alpha(0.12)})
 		}
 		// Deeper behind the words, at the left.
 		p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
 			{Color: deep.Alpha(0.85), At: 0}, {Color: deep.Alpha(0), At: 0.6},
 		}}, 0)
 		// The glow behind the record, and light from above.
-		p.Shadow(ui.Rect{X: cx - 60, Y: cy - 60, W: 120, H: 120}, 60, 0, 0, 140, 30, glow.Alpha(0.32))
+		p.Shadow(ui.Rect{X: cx - 60, Y: cy - 60, W: 120, H: 120}, 60, 0, 0, 140, 30, glow.Alpha(0.45))
 		p.Shadow(ui.Rect{X: r.X + r.W*0.3, Y: r.Y - 80, W: r.W * 0.4, H: 40}, 20, 0, 0, 120, 0, white.Alpha(0.08))
 		// Grooves rippling out, fainter as they go, travelling a groove a
 		// turn by whole pixels of the screen, which the rings are drawn
@@ -355,7 +356,7 @@ func (a *app) dailyPlayButton(c *ui.Context, songs []netease.Track, ours, playin
 	if b.Hovered() {
 		fill = ui.Hex("#f2f2f4")
 	}
-	b.Background(b.AnimateColor("bg", fill, ui.Animation{Duration: 120 * time.Millisecond}))
+	b.Background(b.AnimateColor("bg", fill, motionHover))
 	pose := ui.Pose{}
 	if b.Pressed() {
 		pose.Scale = 0.95
@@ -413,10 +414,10 @@ func (a *app) dailyPicks(c *ui.Context, songs []netease.Track, ours bool) {
 			row := ui.ButtonBase(c.Key(tr.ID)).Row().Gap(12).Padding(7, 12).Radius(14).AlignItems(ui.Center).FocusRing(false).Label(tr.Name)
 			a.songContext(row, tr, 0)
 			bg := white.Alpha(0)
-			if row.Hovered() {
+			if row.Hovered() || a.menuHeld(row) {
 				bg = white.Alpha(0.1)
 			}
-			row.Background(row.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+			row.Background(row.AnimateColor("bg", bg, motionHover))
 			current := ours && cur != nil && cur.ID == tr.ID
 			if current && playing {
 				row.Label("暂停 " + tr.Name)
@@ -432,7 +433,7 @@ func (a *app) dailyPicks(c *ui.Context, songs []netease.Track, ours bool) {
 				if current {
 					a.pl.TogglePlay()
 				} else {
-					a.pl.PlayQueue(songs, i)
+					a.playPicked(songs, i)
 				}
 			}
 		}
@@ -561,13 +562,18 @@ func (a *app) dailyPage(c *ui.Context) {
 					})
 					return
 				}
-				ui.Text(c, fmt.Sprintf("%d 首 · %s", len(songs), a.dailyBlurb())).FontSize(13).TextColor(p.muted)
-				ui.Row(c).Gap(10).Margin(8, 0, 0, 0).Children(func() {
+				a.loadedIn(ui.Text(c, fmt.Sprintf("%d 首 · %s", len(songs), a.dailyBlurb())).FontSize(13).TextColor(p.muted), 1)
+				buttons := ui.Row(c).Gap(10).Margin(8, 0, 0, 0)
+				a.loadedIn(buttons, 2)
+				buttons.Children(func() {
 					if pillButton(c.Key("play"), iconPlay, "播放全部", p.accent, p.onAccent).Clicked() {
 						a.playList(songs, false)
 					}
 					if pillButton(c.Key("shuffle"), iconShuffle, "随机播放", p.hover.Over(p.bg), p.text).Clicked() {
 						a.playList(songs, true)
+					}
+					if pillButton(c.Key("history"), iconHistory, "历史日推", p.hover.Over(p.bg), p.text).Clicked() {
+						a.open(route{page: pageHistoryDaily})
 					}
 					a.batchEntry(c)
 				})

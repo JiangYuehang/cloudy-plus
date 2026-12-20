@@ -109,6 +109,7 @@ func (a *app) stage(c *ui.Context, tr *netease.Track, accent ui.Color) {
 	// In a quiet part a hot comment takes the middle, the lyrics nearly
 	// gone under it (ui_quiet.go).
 	dim, quiet := a.quietShown(c, box, tr, lines, loaded)
+	a.scene.dim = dim
 	if len(lines) == 0 {
 		box.Children(func() {
 			quietUnder(ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center(), dim).Children(func() {
@@ -126,47 +127,100 @@ func (a *app) stage(c *ui.Context, tr *netease.Track, accent ui.Color) {
 	cur := lyrics.Index(lines, pos)
 	// Under a hot comment there is nothing to move: the quiet asks for
 	// the frame where it ends.
-	if pl.Playing() && !(quiet && dim > 0.98) {
+	if pl.Playing() && !(quiet && dim > 0.98) && a.settings.StageStyle != "chisu" && !a.sceneOn(lines) {
 		// 倾诉 shows a part of a line a little before it is sung.
 		lead := 80 * time.Millisecond
-		if a.settings.StageStyle == "tilt" {
+		switch a.settings.StageStyle {
+		case "tilt":
 			lead = tiltLead
+		case "cadenza":
+			lead = cadenzaLead
 		}
 		stageNextFrame(c, lines, cur, pos, lead)
+		if a.settings.StageStyle == "cadenza" && cur >= 0 && !stageBreak(lines, cur, pos) && a.motion != motionOff {
+			// 心象's cloud floats all through a line.
+			c.AnimationFrame()
+		}
 	}
 
 	box.Children(func() {
 		defer a.stageQuiet(c, dim, f, w)
 		quietUnder(ui.Box(c.Key("sung")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough(), dim).Children(func() {
-			// The line before goes as the new one comes.
-			if cur > 0 {
-				gone := float32((pos - lines[cur].At).Seconds()) / 0.4
-				if gone < 1 {
-					a.stageLine(c, &lines[cur-1], pos, f, w, h, 1-easeOutCubic(gone), accent)
+			// 云阶 stacks a line in rows, tall: they keep above the foot,
+			// which is kept for whether a translation may show, not whether
+			// this line has one, for the rows not to jump from line to line
+			// (#118).
+			foot := float32(0)
+			// So does 心象's cloud.
+			if a.settings.StageStyle == "partita" || a.settings.StageStyle == "cadenza" {
+				foot = stageFootRoom(a.settings.LyricTrans || a.settings.LyricRoman)
+			}
+			lb := ui.Box(c.Key("lines")).Absolute().Top(0).Left(0).Right(0).Bottom(foot).PassThrough()
+			// The room the lines have, as laid out last: not the whole of
+			// Now Playing that w and h are, with the bar along its foot.
+			room := lb.LayoutBounds()
+			if room.W <= 0 || room.H <= 0 {
+				room = ui.Rect{W: w, H: h - foot}
+			}
+			lb.Children(func() {
+				// 尺素 writes the whole song on one page.
+				if a.settings.StageStyle == "chisu" {
+					a.chisuStage(c, lines, pos, accent)
+					return
 				}
-			}
-			switch {
-			case cur < 0:
-				a.interlude(c, pos, 0, lines[0].At)
-			case cur+1 < len(lines) && pos > lines[cur].End+time.Second && lines[cur+1].At-lines[cur].End > 4*time.Second:
-				// A long break before the next line.
-				a.interlude(c, pos, lines[cur].End, lines[cur+1].At)
-			default:
-				a.stageLine(c, &lines[cur], pos, f, w, h, 1, accent)
-			}
+				// 换景 draws its words with its sets (sceneStage).
+				if a.sceneOn(lines) {
+					return
+				}
+				// The line before goes as the new one comes.
+				if cur > 0 {
+					gone := float32((pos - lines[cur].At).Seconds()) / 0.4
+					if gone < 1 {
+						a.stageLine(c, &lines[cur-1], pos, f, w, h, room, 1-easeOutCubic(gone), accent)
+					}
+				}
+				switch {
+				case cur < 0:
+					a.interlude(c, pos, 0, lines[0].At)
+				case stageBreak(lines, cur, pos):
+					a.interlude(c, pos, lines[cur].End, lines[cur+1].At)
+				default:
+					a.stageLine(c, &lines[cur], pos, f, w, h, room, 1, accent)
+				}
+			})
 
 			// The translation, and the line coming next, along the foot.
 			ui.Column(c).Absolute().Left(0).Right(0).Bottom(24).AlignItems(ui.Center).Gap(8).PassThrough().Children(func() {
 				if cur >= 0 && lines[cur].Translation != "" && a.settings.LyricTrans {
 					// A fifth smaller than the words it translates.
 					ui.Text(c.Key("translation"), lines[cur].Translation).FontSize(f*0.8).FontWeight(600).TextColor(white.Alpha(0.72)).TextAlign(ui.Center)
+				} else if cur >= 0 && lines[cur].Roman != "" && a.settings.LyricRoman {
+					ui.Text(c.Key("roman"), lines[cur].Roman).FontSize(f*0.8).FontWeight(600).TextColor(white.Alpha(0.72)).TextAlign(ui.Center)
 				}
-				if cur+1 < len(lines) {
+				// 尺素 keeps what is not sung yet unseen.
+				if cur+1 < len(lines) && a.settings.StageStyle != "chisu" && !a.sceneOn(lines) {
 					ui.Text(c.Key("next"), lines[cur+1].Text).FontSize(14).TextColor(white.Alpha(0.32)).TextAlign(ui.Center).SingleLine()
 				}
 			})
 		})
 	})
+}
+
+// stageBreak says the stage is in a long break before the line after
+// cur, showing the interlude.
+func stageBreak(lines []lyrics.Line, cur int, pos time.Duration) bool {
+	return cur+1 < len(lines) && pos > lines[cur].End+time.Second && lines[cur+1].At-lines[cur].End > 4*time.Second
+}
+
+// stageFootRoom is the height along the stage's foot its lines keep clear
+// of: the foot's 24, the line coming next at 14, with the translation at 18
+// over it if one may show, and air above them.
+func stageFootRoom(trans bool) float32 {
+	room := float32(24 + 20 + 20)
+	if trans {
+		room += 26 + 8
+	}
+	return room
 }
 
 // stageNextFrame asks for the next frame of the stage as soon as it
@@ -204,14 +258,17 @@ func stageNextFrame(c *ui.Context, lines []lyrics.Line, cur int, pos, lead time.
 }
 
 // stageLine shows the words of l as they are at pos, the whole line at
-// opacity fade.
-func (a *app) stageLine(c *ui.Context, l *lyrics.Line, pos time.Duration, f, w, h, fade float32, accent ui.Color) {
+// opacity fade; room is where the lines show, for 云阶 to fit in.
+func (a *app) stageLine(c *ui.Context, l *lyrics.Line, pos time.Duration, f, w, h float32, room ui.Rect, fade float32, accent ui.Color) {
 	switch a.settings.StageStyle {
 	case "partita":
-		a.partitaLine(c, l, pos, f, h, fade, accent)
+		a.partitaLine(c, l, pos, f, h, room, fade, accent)
 		return
 	case "tilt":
-		tiltLine(c, l, pos, w, fade, accent, a.settings.StageSparks)
+		a.tiltLine(c, l, pos, w, fade, accent)
+		return
+	case "cadenza":
+		a.cadenzaLine(c, l, pos, room, fade, accent)
 		return
 	}
 	seed := float64(l.At / time.Millisecond)
@@ -238,18 +295,20 @@ func (a *app) stageWord(c *ui.Context, word lyrics.Word, s wordShape, pos time.D
 	since := float32((pos - start).Seconds())
 	after := float32((pos - end).Seconds())
 	singing := float32(max(0.08, (end - word.Start).Seconds()))
+	amp := float32(a.stageAmp())
 
 	// Waiting: small, off to the side, turned and unseen.
-	x := s.x + float32(math.Sin(float64(s.y)))*100
-	y := s.y + float32(math.Cos(float64(s.x)))*50
-	scale, rotate, opacity, blur := float32(0.5), s.rotate+20, float32(0), float32(10)
+	// Keep the sideways travel in the room left for a word coming in.
+	x := s.x + clampF(float32(math.Sin(float64(s.y)))*100*amp, -100, 100)
+	y := s.y + float32(math.Cos(float64(s.x)))*50*amp
+	scale, rotate, opacity, blur := float32(0.5), s.rotate+20*amp, float32(0), float32(10)
 	color := white.Alpha(0.5)
 	glow := float32(0)
 	if since > 0 {
 		// Sung: springing to its place, larger, sharp, filling with light.
 		e := springStep(since)
 		x, y = lerp(x, s.x, e), lerp(y, s.y, e)
-		scale, rotate = lerp(0.5, s.scale*1.4, e), lerp(s.rotate+20, s.rotate, e)
+		scale, rotate = lerp(0.5, s.scale*1.4, e), lerp(rotate, s.rotate, e)
 		opacity = clamp01(since / 0.1)
 		blur = 10 * (1 - clamp01(since/0.2))
 		color = white.Alpha(lerp(0.5, 1, clamp01(since/singing)))
@@ -260,17 +319,14 @@ func (a *app) stageWord(c *ui.Context, word lyrics.Word, s wordShape, pos time.D
 		q := easeOutCubic(after / 0.5)
 		scale = lerp(s.scale*1.4, s.scale, q)
 		opacity = lerp(1, 0.82, q)
-		rotate = s.rotate + s.drift*clamp01(after/5)
+		rotate = s.rotate + s.drift*clamp01(after/5)*amp
 		color = white.Alpha(lerp(1, 0.5, easeOutCubic(after/0.8)))
 		glow = 1 - clamp01(after/0.9)
 	}
 
 	box := ui.Box(c).MarginEnd(s.margin).Translate(x, y).Rotate(rotate).Scale(scale, scale).Opacity(opacity)
 	box.Children(func() {
-		text := ui.Text(c.Key("body"), word.Text).FontSize(f).FontWeight(800).NoWrap().TextColor(color)
-		if blur > 0.3 {
-			text.Blur(blur)
-		}
+		a.stageWordBody(c.Key("body"), word.Text, f, s.scale, blur, color)
 		if glow > 0.01 {
 			// The glow: the word again, in light, blurred around it.
 			ui.Text(c.Key("glow"), word.Text).Absolute().Top(0).Left(0).FontSize(f).FontWeight(800).NoWrap().
@@ -279,6 +335,51 @@ func (a *app) stageWord(c *ui.Context, word lyrics.Word, s wordShape, pos time.D
 	})
 	if a.settings.StageSparks {
 		stageSparks(box, float32((pos - word.Start).Seconds()), float64(word.Start/time.Millisecond), s.last, accent)
+	}
+}
+
+func (a *app) stageWordBody(c *ui.Context, word string, size, wordScale, blur float32, color ui.Color) {
+	if !a.settings.StageHiRes {
+		text := ui.Text(c, word).FontSize(size).FontWeight(800).NoWrap().TextColor(color)
+		if blur > 0.3 {
+			text.Blur(blur)
+		}
+		return
+	}
+
+	rasterSize := stageWordRasterSize(size, wordScale)
+	body := ui.Box(c)
+	if blur > 0.3 {
+		body.Blur(blur)
+	}
+	body.Children(func() {
+		ui.Text(c.Key("layout"), word).FontSize(size).FontWeight(800).NoWrap().Invisible()
+		inkScale := size / rasterSize
+		ui.Text(c.Key("ink"), word).FontSize(rasterSize).FontWeight(800).NoWrap().TextColor(color).
+			Absolute().Left(0).Top(0).TransformOrigin(0, 0).Scale(inkScale, inkScale)
+	})
+}
+
+// stageWordRasterSize keeps the ink size stable through the animation, with
+// room for spring overshoot and the enclosing row's swell.
+func stageWordRasterSize(size, wordScale float32) float32 {
+	rasterSize := float32(128)
+	switch {
+	case size <= 32:
+		rasterSize = 64
+	case size <= 48:
+		rasterSize = 96
+	}
+	peak := size * wordScale * 1.4 * 1.1
+	switch {
+	case peak*1.25 <= rasterSize:
+		return rasterSize
+	case peak*1.5 <= 128:
+		return 128
+	case peak*1.5 <= 160:
+		return 160
+	default:
+		return 192
 	}
 }
 

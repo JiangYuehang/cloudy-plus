@@ -2,6 +2,7 @@ package player
 
 import (
 	"slices"
+	"time"
 
 	"netease-music-mygo/internal/netease"
 )
@@ -13,6 +14,19 @@ import (
 // already queued move there, the others join the queue. With nothing
 // playing, the first of them starts. It returns how many it placed.
 func (p *Player) PlayNext(tracks []netease.Track) int {
+	placed := p.placeNext(tracks)
+	if placed > 0 {
+		if p.track == nil {
+			p.load(max(p.at, 0))
+		} else {
+			p.sync()
+		}
+	}
+	return placed
+}
+
+// placeNext puts tracks in the queue without starting playback.
+func (p *Player) placeNext(tracks []netease.Track) int {
 	if len(tracks) == 0 {
 		return 0
 	}
@@ -45,12 +59,50 @@ func (p *Player) PlayNext(tracks []netease.Track) int {
 		return 0
 	}
 	p.order = slices.Insert(p.order, p.at+1, picked...)
-	if p.track == nil {
-		p.load(max(p.at, 0))
-		return placed
-	}
-	p.sync()
 	return placed
+}
+
+// PlayNow plays t at once, put right after the track that was playing,
+// and leaves what was to come as it was: a song picked from a search is
+// heard now without the queue being replaced by the search's results. A
+// radio playing ends, as a queue of its own does. t playing already goes
+// on, from where it is.
+func (p *Player) PlayNow(t netease.Track) {
+	p.playNow(t, -1)
+}
+
+// PlayNowAt plays t from an explicit point, including when it is already current.
+func (p *Player) PlayNowAt(t netease.Track, from time.Duration) {
+	p.playNow(t, max(from, 0))
+}
+
+func (p *Player) playNow(t netease.Track, from time.Duration) {
+	p.choose()
+	p.endRadio()
+	if len(p.order) == 0 {
+		p.playQueue([]netease.Track{t}, 0, max(from, 0))
+		return
+	}
+	if p.track != nil && p.track.ID == t.ID {
+		if from >= 0 {
+			if !p.playing && !p.loading && p.out == nil {
+				p.loadSkipping(p.at, 0, true, from, 1)
+				return
+			}
+			p.Seek(from)
+			if !p.playing && p.out != nil {
+				p.resume(false)
+				return
+			}
+		}
+		if !p.playing {
+			p.TogglePlay()
+		}
+		return
+	}
+	if p.placeNext([]netease.Track{t}) > 0 {
+		p.loadSkipping(p.at+1, 0, true, max(from, 0), 1)
+	}
 }
 
 // RemoveAt takes the track at pos of the play order out of the queue. The
@@ -134,6 +186,9 @@ func (p *Player) ClearUpcoming() {
 // Clear empties the queue, the track playing too: the music stops, and
 // nothing is left to play until something is chosen again. A radio ends.
 func (p *Player) Clear() {
+	if p.Leaving != nil && p.track != nil {
+		p.Leaving()
+	}
 	if p.radio != "" || p.feed != nil {
 		p.endRadio()
 	}
@@ -144,4 +199,21 @@ func (p *Player) Clear() {
 	p.lyrics, p.lyricsLoaded = nil, false
 	p.cover, p.coverOf = nil, 0
 	p.sync()
+}
+
+// SetPrivileges gives the queued songs whose IDs by has the privileges it
+// has for them: what the listener may play changes with their membership,
+// and a queue kept from an earlier run says what was so then.
+func (p *Player) SetPrivileges(by map[int64]netease.Privilege) {
+	set := func(t *netease.Track) {
+		if pr, ok := by[t.ID]; ok && t.ID > 0 && t.ProgramID == 0 {
+			t.Privilege = &pr
+		}
+	}
+	for i := range p.queue {
+		set(&p.queue[i])
+	}
+	if p.track != nil {
+		set(p.track)
+	}
 }

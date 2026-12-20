@@ -1,6 +1,7 @@
 package netease
 
 import (
+	"context"
 	"net/url"
 	"strconv"
 )
@@ -36,6 +37,10 @@ func (r *SearchResult) Len() int {
 
 // SearchPage returns limit of what matches a query, of a type, from offset.
 func SearchPage(query string, kind SearchType, limit, offset int) (SearchResult, error) {
+	return searchPageContext(context.Background(), query, kind, limit, offset)
+}
+
+func searchPageContext(ctx context.Context, query string, kind SearchType, limit, offset int) (SearchResult, error) {
 	var res struct {
 		Result struct {
 			Songs         []Track         `json:"songs"`
@@ -53,7 +58,7 @@ func SearchPage(query string, kind SearchType, limit, offset int) (SearchResult,
 		} `json:"result"`
 	}
 	q := url.Values{"s": {query}, "type": {strconv.Itoa(int(kind))}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}, "total": {"true"}}
-	if err := get("/api/cloudsearch/pc", q, &res); err != nil {
+	if err := getContext(ctx, "/api/cloudsearch/pc", q, &res); err != nil {
 		return SearchResult{}, err
 	}
 	r := res.Result
@@ -83,6 +88,21 @@ type AlbumProfile struct {
 	// only the albums they saved have one.
 	SubTime int64   `json:"subTime"`
 	Songs   []Track `json:"-"`
+}
+
+// Explicit reports whether the album is explicit: as NetEase marks it, or
+// as a song of it is, where the album itself carries no mark, as older ones
+// don't (8 Mile: 0, fourteen of its sixteen songs marked).
+func (al *AlbumProfile) Explicit() bool {
+	if al.Album.Explicit() {
+		return true
+	}
+	for i := range al.Songs {
+		if al.Songs[i].Explicit() {
+			return true
+		}
+	}
+	return false
 }
 
 // ArtistNames joins the album's artists' names, as its credits read.

@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -45,8 +46,11 @@ func (a *app) choiceCards(c *ui.Context, key, what string, labels []string, chos
 					card.AnimatePose(pose, ui.Snappy)
 					card.Draw(func(p *ui.Painter, r ui.Rect) {
 						if ring > 0.01 {
-							// About the picture, a little way off it.
-							p.Stroke(ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: thumbHeight + 6}, accent.Alpha(ring), 14, 2)
+							// About the picture, a little way off it, as far all
+							// round: the card's padding of 4 is the gap and the
+							// ring, inside its edge, and its corners are the
+							// picture's, 8, as far out.
+							p.Stroke(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: thumbHeight + 8}, accent.Alpha(ring), 8+4, 2)
 						}
 					})
 					card.Children(func() {
@@ -75,6 +79,12 @@ func settingSwitch(c *ui.Context, on *bool) ui.Element {
 	t := c.Theme()
 	sw := ui.SwitchBase(c, on).Size(44, 26).Radius(13).Shrink(0).FocusRing(false)
 	pos := sw.AnimateTo("knob", b2f(*on), ui.Snappy)
+	// Held, the knob stretches toward the side it would go to, as iOS's.
+	held := float32(0)
+	if sw.Pressed() {
+		held = 1
+	}
+	stretch := switchStretch * max(0, sw.AnimateTo("held", held, motionPress))
 	off := ui.RGBA(120, 120, 128, 0.3)
 	if t.Dark {
 		off = ui.RGBA(120, 120, 128, 0.42)
@@ -83,11 +93,22 @@ func settingSwitch(c *ui.Context, on *bool) ui.Element {
 	sw.Draw(func(p *ui.Painter, r ui.Rect) {
 		const in = 2
 		d := r.H - 2*in
-		knob := ui.Rect{X: r.X + in + pos*(r.W-r.H), Y: r.Y + in, W: d, H: d}
+		knob := switchKnob(r, in, pos, stretch)
 		p.Shadow(knob, d/2, 0, 1.5, 4, 0, ui.RGBA(0, 0, 0, 0.28))
 		p.Fill(knob, white, d/2)
 	})
 	return sw
+}
+
+// switchStretch is how much wider a switch's knob is while it is held.
+const switchStretch = 6
+
+// switchKnob is the knob of a switch in r, inset by in, pos of the way
+// across, stretched wider by stretch: from the left while it is off, toward
+// the right, and from the right while it is on, its far side where it was.
+func switchKnob(r ui.Rect, in, pos, stretch float32) ui.Rect {
+	d := r.H - 2*in
+	return ui.Rect{X: r.X + in + pos*(r.W-r.H-stretch), Y: r.Y + in, W: d + stretch, H: d}
 }
 
 // thumbHeight is how tall the cards' pictures are.
@@ -197,10 +218,15 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 		k.sub(label, "", on, func() { a.settingSlider(c.Key(label), label, v, true, k.ink) })
 	}
 	if !k.probe && !k.searching {
-		a.nowPlayingPreview(c)
+		if a.previewPinned() {
+			// Its place, kept, while it stays at the top of the view.
+			ui.Box(c.Key("np-preview-slot")).Height(previewHeight).Margin(18, 0, 0, 0).Draw(func(p *ui.Painter, r ui.Rect) { a.placePreview(r) })
+		} else {
+			a.nowPlayingPreview(c, false)
+		}
 	}
 	k.group("背景", func() {
-		k.block("背景 动态背景 静态 烟雾 光斑 极光 星空 深海 波纹 月夜 封面色", func() { a.backdropCards(c) })
+		k.block("背景 动态背景 静态 烟雾 光斑 极光 星空 深海 波纹 月夜 丝绸 隐现 像素 封面色", func() { a.backdropCards(c) })
 		// Of the scene chosen alone: each keeps its own answer.
 		scene := backdropSceneOf(s.FogStyle)
 		_, own := sceneTints[scene.id]
@@ -217,8 +243,9 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 				}
 			})
 		})
+		a.latentSettings(k, s.Fog && scene.latent)
 	})
-	k.group("光效", func() {
+	k.group("效果", func() {
 		k.row("微光", "当前歌词、进度条与音量带一层柔光", func() {
 			effect("np-light", "播放页微光", &s.NpLight)
 		})
@@ -226,15 +253,17 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 		k.row("进度条烟雾", "进度条化作拖着烟雾的光点", func() {
 			effect("smoke", "进度条烟雾特效", &s.Smoke)
 		})
+		k.row("空闲时隐藏控件", "鼠标静止 3 秒后只留封面、歌名、进度和播放键", func() {
+			k.toggle("np-calm", "播放页空闲时隐藏控件", &s.NpCalm, false, nil)
+		})
 	})
-	k.foot("微光给当前歌词、进度条和音量加一层柔光；进度条烟雾让进度条拖着一个发光的光点。")
 	k.group("歌词", func() {
 		k.row("歌词排版", "滚动，或当前句居中、上下沿圆弧排开的透视", func() {
 			i := 0
 			if s.LyricPerspective {
 				i = 1
 			}
-			if a.segmented(c.Key("lyric-layout"), &i, "滚动", "透视") {
+			if k.pick("lyric-layout", "歌词排版", &i, "滚动", "透视") {
 				s.LyricPerspective = i == 1
 				a.changed()
 			}
@@ -261,24 +290,17 @@ func (a *app) settingsNowPlayingPage(k *settingsKit) {
 			})
 		})
 	})
-	k.foot("透视让当前句居中，上下的歌词沿圆弧排开。把鼠标移到播放页上，也能直接调字号。")
-	k.group("行为", func() {
-		k.row("空闲时隐藏控件", "鼠标静止 3 秒后只留封面、歌名、进度和播放键", func() {
-			k.toggle("np-calm", "播放页空闲时隐藏控件", &s.NpCalm, false, nil)
-		})
-	})
-	k.foot("鼠标静止 3 秒后，只留封面、歌名、进度和播放键。")
 }
 
 func (a *app) settingsLyricsPage(k *settingsKit) {
 	s := &a.settings
 	k.group("歌词内容", func() {
-		k.row("歌词翻译", "播放栏的翻译按钮也能切换", func() {
-			k.toggle("lyric-trans", "歌词翻译", &s.LyricTrans, false, nil)
+		k.row("原文下方", "意译是翻译，音译是日语、韩语等的读音；播放页歌词上方和播放栏的翻译按钮也能切换", func() {
+			under := a.lyricUnder()
+			a.segmentedControl(k.c.Key("lyric-under"), &under, lyricUnderLabels, true, a.setLyricUnder)
 		})
-		k.row("逐字高亮", "唱到哪个字亮到哪个字；关闭后整行一起亮起", func() {
-			words := !s.NpWholeLines
-			k.toggle("np-words", "逐字高亮", &words, false, func() { s.NpWholeLines = !words })
+		k.row("整行亮起", "打开后当前这一行整行一起亮起；关闭时跟唱高亮，唱到哪里亮到哪里（逐字）", func() {
+			k.toggle("np-words", "整行亮起", &s.NpWholeLines, false, nil)
 		})
 		k.row("其他来源逐字歌词", "网易云只有逐行歌词时，从 AMLL 歌词库或酷狗找逐字歌词", func() {
 			k.toggle("more-words", "其他来源逐字歌词", &s.MoreWords, false, func() { moreWordsOn.Store(s.MoreWords) })
@@ -295,8 +317,10 @@ func (a *app) settingsLyricsPage(k *settingsKit) {
 			quiet := !s.HotAll
 			k.toggle("hot-quiet", "仅在间奏时显示热评", &quiet, false, func() { s.HotAll = !quiet })
 		})
+		k.row("高清动态文字", "提升流光、云阶歌词放大和旋转时的清晰度，可能略微增加资源占用", func() {
+			k.toggle("stage-hires", "高清动态文字", &s.StageHiRes, false, nil)
+		})
 	})
-	k.foot("逐字高亮关闭后整行一起亮起。网易云只有逐行歌词时，可以从 AMLL 歌词库或酷狗找逐字歌词。热评模式把歌词换成这首歌的热门评论。")
 	k.group("桌面歌词", func() {
 		k.row("桌面歌词", "在其他窗口之上显示当前歌词", func() {
 			k.toggle("desk-lyrics", "桌面歌词", &s.DeskLyrics, false, a.applyDeskLyrics)
@@ -316,7 +340,7 @@ func (a *app) settingsLyricsPage(k *settingsKit) {
 			})
 		})
 		k.sub("字号", "", s.DeskLyrics, func() {
-			labels, values := scaleChoices(70, 130)
+			labels, values := scaleChoices(int(deskScaleMin*100), int(deskScaleMax*100))
 			k.choose("desk-scale", "桌面歌词字号", scaleLabel(s.DeskScale), labels, func(i int) {
 				s.DeskScale = values[i]
 				a.changed()
@@ -325,11 +349,23 @@ func (a *app) settingsLyricsPage(k *settingsKit) {
 		k.sub("锁定", "鼠标穿过歌词，不挡住下面的内容", s.DeskLyrics, func() {
 			k.toggle("desk-lock", "锁定桌面歌词", &s.DeskLock, false, a.applyDeskLyrics)
 		})
-		k.sub("逐字高亮", "", s.DeskLyrics, func() {
-			k.toggle("desk-words", "逐字高亮", &s.DeskWords, false, nil)
+		k.sub("整行亮起", "打开后当前这一句整句一起亮起；关闭时唱到哪里亮到哪里（逐字）", s.DeskLyrics, func() {
+			whole := !s.DeskWords
+			k.toggle("desk-words", "整行亮起", &whole, false, func() { s.DeskWords = !whole })
 		})
+		k.sub("竖排", "歌词竖着排列，一字一行，翻译在左侧", s.DeskLyrics, func() {
+			vertical := s.DeskVertical
+			k.toggle("desk-vertical", "竖排桌面歌词", &vertical, false, func() { a.setDeskVertical(vertical) })
+		})
+		k.sub("停止播放时隐藏", "暂停或停止后自动隐藏，继续播放时再出现", s.DeskLyrics, func() {
+			k.toggle("desk-hide-stopped", "停止播放时隐藏桌面歌词", &s.DeskHideStopped, false, nil)
+		})
+		if runtime.GOOS == "windows" {
+			k.sub("全屏时也显示", "关闭时，玩全屏游戏或看全屏视频会自动隐藏桌面歌词，避免掉帧", s.DeskLyrics, func() {
+				k.toggle("desk-over-fullscreen", "全屏时也显示桌面歌词", &s.DeskOverFullscreen, false, nil)
+			})
+		}
 	})
-	k.foot("桌面歌词浮在其他窗口之上；锁定后鼠标会穿过它，不挡住下面的内容。")
 }
 
 // The materials the window is made of, as presets of the five switches
@@ -347,7 +383,7 @@ func (s *settings) material() int {
 	switch {
 	case s.GlobalGlass:
 		return materialGlass
-	case s.SidebarGlass && s.MainGlass && s.LiquidGlass && s.GlassPanels:
+	case s.SidebarGlass && s.MainGlass && s.LiquidGlass && s.GlassPanels && !s.MenuPlain && !s.DialogPlain && !s.AnalysisPlain:
 		return materialCover
 	case !s.SidebarGlass && !s.MainGlass && !s.LiquidGlass && !s.GlassPanels:
 		return materialFlat
@@ -410,8 +446,10 @@ func (a *app) materialGroup(k *settingsKit) {
 				return
 			case materialFlat:
 				s.GlobalGlass, s.SidebarGlass, s.MainGlass, s.LiquidGlass, s.GlassPanels = false, false, false, false, false
+				s.MenuPlain, s.DialogPlain, s.AnalysisPlain = false, false, false
 			case materialCover:
 				s.GlobalGlass, s.SidebarGlass, s.MainGlass, s.LiquidGlass, s.GlassPanels = false, true, true, true, true
+				s.MenuPlain, s.DialogPlain, s.AnalysisPlain = false, false, false
 				a.leavePowerSaver()
 				if a.chosenAccent() != "" {
 					a.toast = "已改用封面色背景，所选主题色将不再显示"
@@ -419,16 +457,15 @@ func (a *app) materialGroup(k *settingsKit) {
 			}
 			a.changed()
 		})
+		a.pageImageRows(k)
 		open := sv.materialOpen
-		k.row("自定义", "分别设置侧栏、主界面、播放栏和弹窗", func() {
-			if k.disclosure("material-custom", "自定义材质", open).Clicked() {
-				sv.materialOpen = !open
-				a.redraw()
-			}
+		k.opens("material-custom", "自定义材质", "自定义", "分别设置侧栏、主界面、播放栏和弹窗", open, func() {
+			sv.materialOpen = !open
+			a.redraw()
 		})
 		// What it opens: in a drawer, but as rows where a search looks.
 		parts := func() {
-			k.sub("全局液态玻璃", "通透的封面色背景，播放栏、菜单和对话框用折射玻璃", true, func() {
+			k.sub("全局液态玻璃", "通透的封面色背景，播放栏、菜单和对话框都用玻璃", true, func() {
 				on := s.GlobalGlass
 				if settingSwitch(c.Key("global-glass"), &on).Label("切换全局液态玻璃").Changed() {
 					if on {
@@ -463,15 +500,105 @@ func (a *app) materialGroup(k *settingsKit) {
 			k.sub("主界面封面色背景", "", true, func() {
 				part("main-glass", "主界面封面色背景", &s.MainGlass, coverOn(&s.MainGlass))
 			})
-			k.sub("液态玻璃播放栏", "悬浮的玻璃胶囊，折射其下的内容", true, func() {
-				part("liquid-glass", "液态玻璃播放栏", &s.LiquidGlass, a.leavePowerSaver)
+			k.sub("圆角悬浮播放栏", "播放栏浮在页面上，四角圆润；关闭后贴着窗口底边", true, func() {
+				floats := !s.BarDocked
+				k.toggle("bar-floats", "圆角悬浮播放栏", &floats, false, func() { s.BarDocked = !floats })
 			})
-			k.sub("界面玻璃", "菜单、弹窗和设置面板使用玻璃材质", true, func() {
-				part("glass-panels", "界面玻璃", &s.GlassPanels, a.leavePowerSaver)
+			// Each place is plain (默认), in liquid glass, which bends at its
+			// rim and thickens over what is busy, or in frosted. 玻璃播放栏 and
+			// 界面玻璃 were switches of their own up to 1.3.10.
+			leaveGlobal := func() {
+				if !s.GlobalGlass {
+					return
+				}
+				// Each place keeps the glass the global glass gave it.
+				s.MenuLiquid, s.DialogLiquid = new(!s.frosted(sceneMenu)), new(!s.frosted(sceneDialog))
+				s.GlobalGlass, s.SidebarGlass, s.MainGlass, s.LiquidGlass, s.GlassPanels = false, true, true, true, true
+				s.MenuPlain, s.DialogPlain, s.AnalysisPlain = false, false, false
+				a.toast = "已关闭全局液态玻璃"
+			}
+			glassKind := func(key, label string, scene glassScene, glazed bool, pick func(i int)) {
+				i := 0
+				if glazed {
+					i = 1
+					if s.frosted(scene) {
+						i = 2
+					}
+				}
+				if k.pick(key, label, &i, "默认", "液态玻璃", "毛玻璃") {
+					if i == 0 {
+						leaveGlobal()
+					}
+					pick(i)
+					if i > 0 {
+						a.leavePowerSaver()
+					}
+					a.changed()
+				}
+			}
+			paneKind := func(scene glassScene, liquid func(bool)) func(int) {
+				return func(i int) {
+					plain := s.plainOf(scene)
+					if i == 0 {
+						*plain = true
+						s.tidyPanes()
+						return
+					}
+					if !s.GlassPanels {
+						// The others stay as they were: plain.
+						s.GlassPanels = true
+						s.MenuPlain, s.DialogPlain, s.AnalysisPlain = true, true, true
+					}
+					*plain = false
+					liquid(i == 1)
+				}
+			}
+			placeGlazed := func(scene glassScene) bool {
+				return s.GlobalGlass || s.GlassPanels && !*s.plainOf(scene)
+			}
+			k.sub("播放栏玻璃", "液态玻璃边缘折射、随背景调整浓淡；毛玻璃更朦胧", true, func() {
+				glassKind("bar-glass-kind", "播放栏玻璃", sceneBar, s.GlobalGlass || s.LiquidGlass, func(i int) {
+					s.LiquidGlass = i > 0
+					if i > 0 {
+						s.BarFrost = i == 2
+					}
+				})
 			})
-			refractive := s.playerGlass() || s.GlobalGlass
-			k.sub("玻璃透明度", "", refractive, func() {
-				a.settingSlider(c.Key("玻璃透明度"), "玻璃透明度", &s.GlassClear, true, k.ink)
+			k.sub("菜单与浮层玻璃", "菜单、下拉列表、提示和托盘菜单", true, func() {
+				glassKind("menu-glass-kind", "菜单与浮层玻璃", sceneMenu, placeGlazed(sceneMenu), paneKind(sceneMenu, func(l bool) { s.MenuLiquid = new(l) }))
+			})
+			k.sub("对话框与设置玻璃", "对话框、设置和私信面板", true, func() {
+				glassKind("dialog-glass-kind", "对话框与设置玻璃", sceneDialog, placeGlazed(sceneDialog), paneKind(sceneDialog, func(l bool) { s.DialogLiquid = new(l) }))
+			})
+			k.sub("分析页卡片玻璃", "播放页「分析」里的两张卡片", true, func() {
+				glassKind("analysis-glass-kind", "分析页卡片玻璃", sceneAnalysis, placeGlazed(sceneAnalysis), paneKind(sceneAnalysis, func(l bool) { s.AnalysisFrost = !l }))
+			})
+			// Where Windows's transparency effects are off, the glass chosen
+			// above is solid: said, with the way to keep it (#69).
+			if a.sysOpaque || s.IgnoreSystemTransparency || k.searching {
+				k.sub("无视系统透明效果设置", onSystem("", "关闭了透明效果时，玻璃会改用不透明底色；打开后仍按上面的设置显示玻璃"), true, func() {
+					k.toggle("ignore-system-transparency", "无视系统透明效果设置", &s.IgnoreSystemTransparency, false, nil)
+				})
+			}
+			refractive := s.playerGlass() && !s.BarFrost
+			for _, scene := range []glassScene{sceneMenu, sceneDialog, sceneAnalysis} {
+				refractive = refractive || s.glassIn(scene) && !s.frosted(scene)
+			}
+			k.block("玻璃预览 玻璃透明度 折射强度", func() {
+				if refractive {
+					a.glassPreview(c)
+				}
+			})
+			k.sub("玻璃透明度", "浅色和深色模式各自记住", refractive, func() {
+				clear := &s.GlassClear
+				if a.pal.dark {
+					if s.GlassClearDark == nil {
+						v := s.GlassClear
+						s.GlassClearDark = &v
+					}
+					clear = s.GlassClearDark
+				}
+				a.settingSlider(c.Key("玻璃透明度"), "玻璃透明度", clear, true, k.ink)
 			})
 			k.sub("折射强度", "", refractive, func() {
 				a.settingSlider(c.Key("折射强度"), "折射强度", &s.GlassBend, true, k.ink)
@@ -482,6 +609,9 @@ func (a *app) materialGroup(k *settingsKit) {
 		} else {
 			drawer(c, "material-parts", open, parts)
 		}
+		k.row("封面上的顶部遮罩", "在有封面的页面顶部铺一层淡淡的底色，让右上角的最小化、关闭按钮看得更清楚", func() {
+			k.toggle("top-veil", "封面上的顶部遮罩", &s.TopVeil, false, nil)
+		})
 		k.row("省电模式", "一键关闭玻璃、封面旋转、微光和动态背景；再关一次恢复原样", func() {
 			on := s.PowerSaver
 			if settingSwitch(c.Key("power-saver"), &on).Label("省电模式").Changed() {
@@ -489,7 +619,6 @@ func (a *app) materialGroup(k *settingsKit) {
 			}
 		})
 	})
-	k.foot("省电模式会一键关闭玻璃、封面旋转、微光和动态背景；再关一次恢复原样。")
 }
 
 func (a *app) settingsAppearancePage(k *settingsKit) {
@@ -505,16 +634,22 @@ func (a *app) settingsAppearancePage(k *settingsKit) {
 					i = k
 				}
 			}
-			if a.segmented(c.Key("motion"), &i, "完整", "精简", "关闭") {
+			if k.pick("motion", "界面动画", &i, "完整", "精简", "关闭") {
 				s.Motion = modes[i]
 				a.changed()
 			}
 		})
+		// Only where the desktop asks for less motion, or it was turned on:
+		// elsewhere it changes nothing (PR #28).
+		if s.IgnoreSystemMotion || c.Preferences().ReduceMotion || k.searching {
+			k.row("无视系统动效设置", onSystem("", "关闭了动画效果时，仍按上面的设置播放动画"), func() {
+				k.toggle("ignore-system-motion", "无视系统动效设置", &s.IgnoreSystemMotion, false, nil)
+			})
+		}
 		k.row("封面旋转", "播放时播放栏里的封面像黑胶一样转动", func() {
 			k.toggle("bar-spin", "播放栏封面旋转", &s.BarSpin, false, a.leavePowerSaver)
 		})
 	})
-	k.foot("精简时界面动画只保留淡入淡出。封面旋转是播放栏里的封面像黑胶一样转动。")
 	k.group("文字", func() {
 		k.row("界面缩放", "也可以按 Ctrl 加 + 或 - 调整，Ctrl 加 0 恢复", func() {
 			labels, values := scaleChoices(80, 200)
@@ -534,39 +669,77 @@ func (a *app) settingsHomePage(k *settingsKit) {
 	s := &a.settings
 	a.deckSettings(k)
 	k.group("侧边栏", func() {
+		a.sideSettings(k)
 		k.rowOf(settingRow{label: "侧边栏大小", desc: "歌单、专辑的封面和文字大小",
 			tip: "拖动侧边栏右边缘可以调整宽度，双击边缘恢复"}, func() {
 			labels := make([]string, len(sidebarSizes))
-			for i, sz := range sidebarSizes {
-				labels[i] = sz.label
+			i := 0
+			for j, sz := range sidebarSizes {
+				labels[j] = sz.label
+				if sz.id == s.SidebarSize {
+					i = j
+				}
 			}
-			k.choose("sidebar-size", "侧边栏大小", a.sidebarSizeLabel(), labels, func(i int) {
+			if k.pick("sidebar-size", "侧边栏大小", &i, labels...) {
 				s.SidebarSize = sidebarSizes[i].id
 				a.changed()
-			})
+			}
 		})
 		k.row("列出全部歌单", "关闭时每组只列出前 8 个，其余在「我的主页」里", func() {
-			k.toggle("sidebar-all", "侧边栏列出全部歌单", &s.SidebarAll, false, nil)
+			k.toggle("sidebar-all", "侧边栏列出全部歌单", &s.SidebarAll, false, func() { a.mineSidebar.expanded = nil })
+		})
+		k.row("歌单按最近播放排序", "「我喜欢的音乐」固定在最前，其余按在这台电脑上最近播放的先后排列；打开时不能拖动调整顺序", func() {
+			k.toggle("sidebar-recent", "侧边栏歌单按最近播放排序", &s.SidebarRecent, false, nil)
 		})
 	})
-	k.foot("关闭「列出全部歌单」时每组只列前 8 个，其余在「我的主页」里。拖动侧边栏右边缘可以调整宽度。")
 }
 
-// disclosure is the arrow at the end of a row that opens what is under
-// it: pointing at it while closed, and down once open.
-func (k *settingsKit) disclosure(key, label string, open bool) ui.Element {
-	c := k.c
-	b := ui.ButtonBase(c.Key(key)).Size(30, 30).Radius(999).Center().Shrink(0).FocusRing(false).Role(ui.RoleDisclosure).Label(label)
-	b.Expanded(open)
-	bg := ui.Color{}
-	if b.Hovered() {
-		bg = k.ink.hover
-	}
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
-	b.Children(func() {
-		ui.Icon(c, iconDown).Size(15, 15).TextColor(k.ink.muted).Rotate(b.AnimateTo("turn", -90*(1-b2f(open)), motionFast))
+// opens is a row, label over desc, that opens what is under it, as the
+// calendar's contents: all of it a button called name, its chevron at the
+// end turning down as it opens. toggle opens or closes it.
+func (k *settingsKit) opens(key, name, label, desc string, open bool, toggle func()) {
+	o := &rowOpens{key: key, name: name, open: open, toggle: toggle}
+	k.rowOf(settingRow{label: label, desc: desc, opens: o}, func() {
+		c := k.c
+		bg := ui.Color{}
+		if o.hovered {
+			bg = k.ink.hover
+		}
+		chevron := ui.Box(c.Key(key+"-chevron")).Size(30, 30).Radius(999).Center().Shrink(0)
+		chevron.Background(chevron.AnimateColor("bg", bg, motionHover))
+		chevron.Children(func() {
+			ui.Icon(c, iconDown).Size(15, 15).TextColor(k.ink.muted).Rotate(chevron.AnimateTo("turn", -90*(1-b2f(open)), motionFast))
+		})
 	})
-	return b
+}
+
+// rowOpening is a settings row, a button if it opens what is under it,
+// lit as the pointer is over it, and more as it is pressed.
+func (k *settingsKit) rowOpening(o *rowOpens) ui.Element {
+	if o == nil {
+		return ui.Row(k.c)
+	}
+	row := ui.Row(k.c.Key(o.key)).Role(ui.RoleDisclosure).Label(o.name).Expanded(o.open).FocusRing(false)
+	o.hovered, o.at = row.Hovered(), row.Bounds()
+	if row.Clicked() {
+		o.toggle()
+	}
+	lit := ui.Color{}
+	switch {
+	case row.Pressed():
+		lit = k.ink.press
+	case row.Hovered():
+		lit = k.ink.hover
+	}
+	o.lit = row.AnimateColor("lit", lit, motionHover)
+	return row
+}
+
+// rowLit paints the light of the row of o, inset from the card's edges.
+func rowLit(p *ui.Painter, b ui.Rect, o *rowOpens) {
+	if o != nil && o.lit.A > 0 {
+		p.Fill(ui.Rect{X: b.X + 6, Y: b.Y + 3, W: b.W - 12, H: b.H - 6}, o.lit, 14)
+	}
 }
 
 // npPreview is Now Playing in small, at the head of its settings: its
@@ -576,6 +749,20 @@ type npPreview struct {
 	start  time.Time
 	at     time.Time
 	w, h   int
+	shown  previewBackdrop
+	// top is where the preview stands in the page, from the top of the
+	// page's view when it is scrolled to the start, once it has been laid
+	// out (placed): scrolled past it, the preview stays at the view's top
+	// (previewPinned).
+	top    float32
+	placed bool
+}
+
+type previewBackdrop struct {
+	style       string
+	tint        ui.Color
+	fog, moving bool
+	tune        latentTune // 隐现 as set out, which it shows as it changes
 }
 
 // previewDrops are drops as music lets them fall, one after another,
@@ -595,19 +782,30 @@ func previewDrops(drift float32) []float32 {
 
 // nowPlayingPreview shows Now Playing in small: what the settings under
 // it change, as they change it.
-func (a *app) nowPlayingPreview(c *ui.Context) {
+func (a *app) nowPlayingPreview(c *ui.Context, pinned bool) {
 	s := &a.settings
 	pv := &a.settingsView.preview
 	still := c.Preferences().ReduceMotion
 	cover := a.thumbTint()
 	style := s.FogStyle
+	scene := backdropSceneOf(style)
 	tint := cover
 	if s.Fog {
-		tint = s.tintOf(backdropSceneOf(style).id, cover)
+		tint = s.tintOf(scene.id, cover)
 	}
 	fog := s.Fog
-	box := ui.Box(c.Key("np-preview")).Height(196).Radius(20).Margin(18, 0, 0, 0).Background(white.Alpha(0.06)).Label("播放页预览")
+	backdrop := previewBackdrop{style: style, tint: tint, fog: fog, moving: fog && !still}
+	if scene.latent {
+		backdrop.tune = s.latentTune()
+	}
+	box := ui.Box(c.Key("np-preview")).Height(previewHeight).Radius(20).Background(white.Alpha(0.06)).Label("播放页预览")
+	if !pinned {
+		box.Margin(18, 0, 0, 0)
+	}
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
+		if !pinned {
+			a.placePreview(r)
+		}
 		w, h := int(r.W), int(r.H)
 		if w < 2 || h < 2 {
 			return
@@ -624,20 +822,30 @@ func (a *app) nowPlayingPreview(c *ui.Context) {
 		if still {
 			drift = 6.4
 		}
-		if pv.at.IsZero() || now.Sub(pv.at) >= backdropFrame-2*time.Millisecond {
-			pv.at = now
+		if pv.at.IsZero() || backdrop != pv.shown || backdrop.moving && now.Sub(pv.at) >= backdropFrame-2*time.Millisecond {
+			pv.at, pv.shown = now, backdrop
 			pv.canvas.Draw(p, func(cp *ui.Painter) {
 				b := ui.Rect{W: float32(w), H: float32(h)}
 				if !fog {
 					drawBackdrop(cp, b, nil, tint)
 					return
 				}
-				drops := previewDrops(drift)
-				drawSceneDrops(cp, b, style, tint, drift, 0.3, drops, nil)
-				drawSceneOver(cp, b, style, tint, drift, 0.3, 1, drops, nil)
+				if scene.latent {
+					drawLatent(cp, b, tint, latentPicture(drift, 0.3, backdrop.tune))
+					return
+				}
+				var drops, leaves []float32
+				if scene.drops {
+					drops = previewDrops(drift)
+				}
+				if scene.over != nil {
+					leaves = demoLeaves(drift)
+				}
+				drawSceneDrops(cp, b, style, tint, drift, 0.3, drops, leaves, nil)
+				drawSceneOver(cp, b, style, tint, drift, 0.3, 1, drops, leaves)
 			})
 		}
-		if fog && !still {
+		if backdrop.moving {
 			p.After(backdropFrame)
 		}
 	})
@@ -706,4 +914,92 @@ func (a *app) nowPlayingPreview(c *ui.Context) {
 			})
 		})
 	})
+}
+
+// latentSettings set 隐现 out, under its card while it is the backdrop
+// (on): a row that opens what it sets, each slider at its middle Folia's
+// own. Values kept from before it opened (when it was a
+// switch, turned off) go back to Folia's as it is first opened.
+func (a *app) latentSettings(k *settingsKit, on bool) {
+	c, s, sv := k.c, &a.settings, &a.settingsView
+	if !on && !k.searching {
+		return
+	}
+	if s.Latent == nil {
+		d := defaultLatentTune()
+		s.Latent = &d
+	}
+	t := s.Latent
+	open := sv.latentOpen
+	k.opens("latent-custom", "自定义隐现", "自定义隐现", "图层、像素、流速和网格", open, func() {
+		sv.latentOpen = !open
+		a.redraw()
+	})
+	if k.probe || k.searching {
+		a.latentRows(k, t, on)
+	} else {
+		drawer(c, "latent-parts", open, func() { a.latentRows(k, t, on) })
+	}
+}
+
+// latentRows are the rows latentSettings opens, which set t.
+func (a *app) latentRows(k *settingsKit, t *latentTune, shown bool) {
+	c, s := k.c, &a.settings
+	if !s.LatentTuned {
+		*t = defaultLatentTune()
+		s.LatentTuned = true
+	}
+	grain, mesh := t.Layers != 2, t.Layers != 1
+	const mid = "。滑块在中间（50%）是默认值"
+	// A layer not shown keeps its rows, dimmed.
+	slider := func(key, label, desc string, v *float64, lit bool) {
+		k.sub(label, desc+mid, shown, func() { a.settingSlider(c.Key("latent-"+key), label, v, lit, k.ink) })
+	}
+	k.sub("图层", "叠加是像素光带以柔光叠在流动的网格上；也可以只看其中一层", shown, func() {
+		if k.pick("latent-layers", "图层", &t.Layers, "叠加", "只像素", "只网格") {
+			a.changed()
+		}
+	})
+	slider("over", "底色遮罩", "盖在最上面的一层底色，越大画面越暗、歌词越清楚", &t.Over, true)
+	slider("px", "像素大小", "每个像素方格的大小", &t.Px, grain)
+	slider("opacity", "像素浓度", "像素光带有多浓", &t.Opacity, grain)
+	k.sub("像素随低音变小", "Folia 的做法：低音越重像素越小，鼓点时整片像素会跟着跳动", shown, func() {
+		k.toggle("latent-bass-px", "像素随低音变小", &t.BassPx, !grain, nil)
+	})
+	k.sub("对齐整像素", "像素方格对齐屏幕的像素，缩放 125%、150% 时不出现一宽一窄的条纹", shown, func() {
+		snap := !t.Loose
+		k.toggle("latent-snap", "对齐整像素", &snap, !grain, func() { t.Loose = !snap })
+	})
+	slider("grain-speed", "光带流速", "安静时像素光带流动的速度", &t.GrainSpeed, grain)
+	slider("grain-beat", "光带随乐加速", "鼓点时像素光带最快流多快", &t.GrainBeat, grain)
+	slider("mesh-speed", "网格流速", "安静时网格颜色流动的速度", &t.MeshSpeed, mesh)
+	slider("mesh-beat", "网格随乐加速", "鼓点时网格颜色最快流多快", &t.MeshBeat, mesh)
+	slider("distortion", "扭曲", "网格颜色被拉扯、弯曲的程度", &t.Distortion, mesh)
+	slider("swirl", "旋涡", "网格绕中心旋转的程度", &t.Swirl, mesh)
+	k.sub("恢复默认", "隐现的参数都回到默认值", shown, func() {
+		if k.button("latent-reset", "恢复", nil, *t == defaultLatentTune(), false).Clicked() {
+			*t = defaultLatentTune()
+			a.changed()
+		}
+	})
+}
+
+// previewHeight is the height of Now Playing in small.
+const previewHeight = 196
+
+// placePreview notes where the preview, at r, stands in its page.
+func (a *app) placePreview(r ui.Rect) {
+	v := &a.settingsView
+	pv := &v.preview
+	pv.top = r.Y - v.viewTop + v.scroll[settingsNowPlaying].Y
+	pv.placed = true
+}
+
+// previewPinned reports whether 播放页's page is scrolled past the top of
+// its preview, which then stays at the top of the view, above the settings
+// that pass under it: what they change shows as they change it.
+func (a *app) previewPinned() bool {
+	v := &a.settingsView
+	return v.tab == settingsNowPlaying && !v.searching() && v.preview.placed &&
+		v.scroll[settingsNowPlaying].Y > v.preview.top
 }

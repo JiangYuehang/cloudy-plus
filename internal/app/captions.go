@@ -60,6 +60,9 @@ type captionState struct {
 	work    *captionWork  // the transcription running, or nil
 	failed  int64         // the episode the transcription failed for
 	saved   time.Duration // how far the transcript on disk is written down
+	// idle, while it holds, lets the model go once nothing has asked for
+	// it for keepCaptionModelFor: a gigabyte is held for nothing then.
+	idle *time.Timer
 }
 
 // modelState is the model's: whether it is installed, or downloading.
@@ -198,6 +201,7 @@ func (a *app) deleteModel() {
 	if err != nil {
 		return
 	}
+	transitions := a.automixReady()
 	go func() {
 		recognizer.Lock()
 		if recognizer.t != nil {
@@ -205,6 +209,10 @@ func (a *app) deleteModel() {
 			recognizer.t = nil
 		}
 		removeModel(dir)
+		if !transitions {
+			// The ONNX Runtime stays while smart transitions use it.
+			removeRuntime(dir)
+		}
 		recognizer.Unlock()
 	}()
 }
@@ -232,8 +240,9 @@ func (a *app) syncCaptions() {
 		return
 	}
 	if cs.tr == nil || !a.pl.Ready() {
-		// The model stays for once the episode or its transcript loads.
-		a.pauseCaptions()
+		// The model stays for a while, for the episode or its transcript to
+		// load, and then goes, as it is a gigabyte held for nothing.
+		a.keepCaptionModel()
 		return
 	}
 	from, until, ok := captionStart(cs.tr.Spans, a.pl.Position(), a.pl.Duration())
@@ -255,6 +264,7 @@ func (a *app) syncCaptions() {
 // go once it has.
 func (a *app) stopCaptions() {
 	a.pauseCaptions()
+	a.wantCaptionModel()
 	releaseRecognizer()
 }
 
@@ -263,6 +273,42 @@ func (a *app) pauseCaptions() {
 	if w := a.captions.work; w != nil {
 		w.cancel()
 		a.captions.work = nil
+	}
+}
+
+// keepCaptionModelFor is how long the model stays loaded with nothing asking
+// for it: it may be asked for again in a moment (a seek, a paused episode
+// played on), and loading it again takes seconds.
+const keepCaptionModelFor = 60 * time.Second
+
+// keepCaptionModel pauses the transcription, keeping the model a while: asked
+// for again, its timer stops; not, it goes.
+func (a *app) keepCaptionModel() {
+	cs := &a.captions
+	a.pauseCaptions()
+	if cs.idle != nil {
+		// Counting already: waiting on, as the player changes, is not
+		// asking for it.
+		return
+	}
+	cs.idle = time.AfterFunc(keepCaptionModelFor, func() {
+		a.post(func() {
+			cs.idle = nil
+			// Meanwhile one may have been started again.
+			if cs.work != nil {
+				return
+			}
+			releaseRecognizer()
+		})
+	})
+}
+
+// wantCaptionModel stops the idle timer: the model is wanted now.
+func (a *app) wantCaptionModel() {
+	cs := &a.captions
+	if cs.idle != nil {
+		cs.idle.Stop()
+		cs.idle = nil
 	}
 }
 
@@ -281,6 +327,7 @@ func releaseRecognizer() {
 // transcribe writes down the episode playing from from up to until, on a
 // goroutine.
 func (a *app) transcribe(program int64, from, until time.Duration) {
+	a.wantCaptionModel()
 	dir, err := modelDir()
 	if err != nil {
 		return

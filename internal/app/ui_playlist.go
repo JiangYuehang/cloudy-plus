@@ -27,8 +27,9 @@ type plView struct {
 	sorted  int
 	tracks  []netease.Track
 	matched bool
-	album   string // the album chosen in the album index, by albumKey: only its songs show
-	only    string // the album the songs shown were kept to
+	whole   []netease.Track // the list searched, whose songs tracks are
+	album   string          // the album chosen in the album index, by albumKey: only its songs show
+	only    string          // the album the songs shown were kept to
 	// groups are the albums the songs shown fall in, sorted by album; all,
 	// those of every song matched, for the album index.
 	groups, all []albumGroup
@@ -97,13 +98,107 @@ func artistGroups(tracks []netease.Track) []albumGroup {
 var plSorts = []string{"默认排序", "按歌名", "按歌手", "按时长", "按专辑"}
 
 // albumArtist tells apart albums of one name that NetEase does not know,
-// as files of the listener's: by their artist. NetEase's own albums are
-// told apart by their ID, and keep their songs of several artists together.
+// as files of the listener's: by their artist, as albumLead names it, in
+// any case. NetEase's own albums are told apart by their ID, and keep
+// their songs of several artists together.
 func albumArtist(t *netease.Track) string {
 	if t.Album.ID != 0 {
 		return ""
 	}
+	return strings.ToLower(albumLead(t))
+}
+
+// albumLead is the artist of t's album: its file's album artist, or else
+// the first of the artists its song names. A file names them all in one,
+// "Lil Tjay / Polo G" or "Lil Tjay feat. Polo G": the songs of one album
+// with guests were albums of their own (#347).
+func albumLead(t *netease.Track) string {
+	if a := strings.TrimSpace(t.Album.TagArtist); a != "" {
+		return a
+	}
+	if t.LocalPath != "" && len(t.Artists) > 0 && t.Artists[0].ID == 0 {
+		// Named by its tags, not by NetEase, whose artists come apart.
+		return leadArtist(firstArtist(t))
+	}
 	return firstArtist(t)
+}
+
+// artistSeparators part the artists a file names in one: the first of them
+// leads.
+var artistSeparators = []string{" feat. ", " feat ", " ft. ", " ft ", " Feat. ", " Ft. ", " FEAT. ", "(feat.", "(ft.", "/", ";", "；", "、", ",", "，"}
+
+// leadArtist is the first of the artists names says in one.
+func leadArtist(names string) string {
+	lead := names
+	for _, sep := range artistSeparators {
+		if i := strings.Index(lead, sep); i > 0 {
+			lead = lead[:i]
+		}
+	}
+	if lead = strings.TrimSpace(lead); lead != "" {
+		return lead
+	}
+	return strings.TrimSpace(names)
+}
+
+// joinKnownAlbums gives the files of tracks that NetEase knows no album of
+// the album of songs of tracks it does know, of their name and artist: one
+// album's songs found on NetEase and those not were two albums (#347).
+func joinKnownAlbums(tracks []netease.Track) {
+	type known struct {
+		id      int64
+		pic     string
+		artists map[string]bool
+	}
+	albums := map[string][]*known{}
+	for i := range tracks {
+		t := &tracks[i]
+		if t.Album.ID == 0 || t.Album.Name == "" {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(t.Album.Name))
+		var k *known
+		for _, c := range albums[name] {
+			if c.id == t.Album.ID {
+				k = c
+			}
+		}
+		if k == nil {
+			k = &known{id: t.Album.ID, pic: t.Album.PicURL, artists: map[string]bool{}}
+			albums[name] = append(albums[name], k)
+		}
+		k.artists[strings.ToLower(albumLead(t))] = true
+		for _, ar := range t.Artists {
+			k.artists[strings.ToLower(ar.Name)] = true
+		}
+	}
+	if len(albums) == 0 {
+		return
+	}
+	for i := range tracks {
+		t := &tracks[i]
+		if t.Album.ID != 0 || t.Album.Name == "" {
+			continue
+		}
+		cands := albums[strings.ToLower(strings.TrimSpace(t.Album.Name))]
+		lead := strings.ToLower(albumLead(t))
+		var to *known
+		for _, c := range cands {
+			if c.artists[lead] {
+				to = c
+				break
+			}
+		}
+		if to == nil && len(cands) == 1 && (lead == "" || lead == "未知歌手") {
+			to = cands[0]
+		}
+		if to != nil {
+			t.Album.ID = to.id
+			if t.Album.PicURL == "" {
+				t.Album.PicURL = to.pic
+			}
+		}
+	}
 }
 
 // byAlbum orders songs so that each album's keep together: by the album's
@@ -143,7 +238,7 @@ func albumGroups(tracks []netease.Track) []albumGroup {
 			if g.cover == "" {
 				g.cover = t.Album.PicURL
 			}
-			if g.artist != firstArtist(t) {
+			if g.artist != albumLead(t) {
 				g.artist = "多位歌手"
 			}
 			continue
@@ -152,7 +247,7 @@ func albumGroups(tracks []netease.Track) []albumGroup {
 		if name == "" {
 			name = "未知专辑"
 		}
-		groups = append(groups, albumGroup{key: albumKey(t), name: name, artist: firstArtist(t), cover: t.Album.PicURL, id: t.Album.ID,
+		groups = append(groups, albumGroup{key: albumKey(t), name: name, artist: albumLead(t), cover: t.Album.PicURL, id: t.Album.ID,
 			start: i, n: 1, length: t.Length()})
 	}
 	return groups
@@ -191,17 +286,7 @@ func (a *app) listShown(tracks []netease.Track) []netease.Track {
 			out = append(out, tr)
 		}
 	}
-	switch v.sort {
-	case 1:
-		slices.SortStableFunc(out, func(x, y netease.Track) int { return strings.Compare(x.Name, y.Name) })
-	case 2:
-		slices.SortStableFunc(out, func(x, y netease.Track) int { return strings.Compare(firstArtist(&x), firstArtist(&y)) })
-	case 3:
-		slices.SortStableFunc(out, func(x, y netease.Track) int { return int(y.Length() - x.Length()) })
-	case sortAlbum:
-		a.numberTracks(out)
-		slices.SortStableFunc(out, byAlbum)
-	}
+	a.sortShown(out)
 	v.groups, v.all = nil, nil
 	switch {
 	case v.sort == sortAlbum && a.route.page != pageAlbum:
@@ -222,11 +307,29 @@ func (a *app) listShown(tracks []netease.Track) []netease.Track {
 		}
 	}
 	v.of, v.n, v.asked, v.sorted, v.tracks, v.matched, v.only = &tracks[0], len(tracks), q, v.sort, out, true, v.album
+	v.whole = tracks
 	return out
 }
 
-// toolRows lists tracks as trackRows does, with listTools under the header.
-func (a *app) toolRows(c *ui.Context, tracks []netease.Track, covers bool, header func(c *ui.Context)) {
+// sortShown sorts tracks as the list is sorted.
+func (a *app) sortShown(tracks []netease.Track) {
+	switch a.plView.sort {
+	case 1:
+		slices.SortStableFunc(tracks, func(x, y netease.Track) int { return strings.Compare(x.Name, y.Name) })
+	case 2:
+		slices.SortStableFunc(tracks, func(x, y netease.Track) int { return strings.Compare(firstArtist(&x), firstArtist(&y)) })
+	case 3:
+		slices.SortStableFunc(tracks, func(x, y netease.Track) int { return int(y.Length() - x.Length()) })
+	case sortAlbum:
+		a.numberTracks(tracks)
+		joinKnownAlbums(tracks) // tracks are the list's copies
+		slices.SortStableFunc(tracks, byAlbum)
+	}
+}
+
+// toolRows lists tracks as trackRows does, with listTools under the header,
+// and footer, if any, after them.
+func (a *app) toolRows(c *ui.Context, tracks []netease.Track, covers bool, header func(c *ui.Context), footer ...func(c *ui.Context)) {
 	if a.plView.route == a.route {
 		a.albumMoved(c.Now())
 	}
@@ -235,6 +338,7 @@ func (a *app) toolRows(c *ui.Context, tracks []netease.Track, covers bool, heade
 	if len(shown) == 0 && len(tracks) > 0 {
 		foot = append(foot, func(c *ui.Context) { a.empty(c, "没有匹配的歌曲") })
 	}
+	foot = append(foot, footer...)
 	groups := a.plView.groups
 	g, open := a.albumOpen()
 	if open {
@@ -278,6 +382,16 @@ func (a *app) pageArt() string {
 		}
 	case pageDownloads:
 		return a.downloadArtURL()
+	case pageLocal:
+		if covers := listCovers(a.lib.tracks); len(covers) > 0 {
+			return covers[0]
+		}
+	case pageCloud:
+		if d := a.cloud.drive; d != nil {
+			if covers := listCovers(d.Songs); len(covers) > 0 {
+				return covers[0]
+			}
+		}
 	case pageStyle:
 		if url := styleCover(a.style.songs.Songs); url != "" {
 			return url
@@ -324,6 +438,60 @@ func longTime(d time.Duration) string {
 	return fmt.Sprintf("%d 小时 %d 分钟", m/60, m%60)
 }
 
+// playPicked plays the song at i of a list it was clicked in: the list as
+// the queue, or, as the settings choose, the song alone after the one
+// playing, as a song searched for always does.
+func (a *app) playPicked(tracks []netease.Track, i int) {
+	if a.settings.ClickAdds {
+		a.pl.PlayNow(tracks[i])
+		return
+	}
+	if a.heartPick(&tracks[i]) {
+		a.heartFrom(tracks[i])
+		return
+	}
+	a.pl.PlayQueue(tracks, i)
+}
+
+// queueShown is what plays as the song at i of the songs the page lists is
+// chosen, and where that song is in it: the songs listed, or, found by a
+// search of the list, all of the list, sorted as it is, rather than the
+// songs found replacing the queue (#213). An album the list is kept to
+// stays that album.
+func (a *app) queueShown(tracks []netease.Track, i int) ([]netease.Track, int) {
+	v := &a.plView
+	searched := v.matched && v.route == a.route && v.asked != "" &&
+		len(v.tracks) == len(tracks) && &v.tracks[0] == &tracks[0]
+	kept := v.album != "" && len(v.groups) == 1 && v.groups[0].key == v.album
+	if !searched || kept {
+		return tracks, i
+	}
+	// Which of the same songs it is: a list may have one twice.
+	nth := 0
+	for j := range i {
+		if sameSong(&tracks[j], &tracks[i]) {
+			nth++
+		}
+	}
+	whole := slices.Clone(v.whole)
+	a.sortShown(whole)
+	for at := range whole {
+		if !sameSong(&whole[at], &tracks[i]) {
+			continue
+		}
+		if nth == 0 {
+			return whole, at
+		}
+		nth--
+	}
+	return tracks, i
+}
+
+// sameSong reports whether x and y are one song: of NetEase, or a file.
+func sameSong(x, y *netease.Track) bool {
+	return x.ID == y.ID && x.ProgramID == y.ProgramID && x.LocalPath == y.LocalPath
+}
+
 // playList plays tracks from the first that can, shuffled or not.
 func (a *app) playList(tracks []netease.Track, shuffled bool) {
 	if shuffled {
@@ -343,7 +511,7 @@ func (a *app) playList(tracks []netease.Track, shuffled bool) {
 func randomPlayable(tracks []netease.Track) int {
 	var ok []int
 	for i := range tracks {
-		if tracks[i].Playable() {
+		if tryable(&tracks[i]) {
 			ok = append(ok, i)
 		}
 	}
@@ -375,32 +543,53 @@ func (a *app) pageAura(page ui.Element, url string) {
 	})
 }
 
+type stackCover struct {
+	key any
+	url string
+}
+
 // coverStack piles the covers of the first songs beside what a playlist says,
 // and fans them out under the pointer, as the daily card's. A narrow window
 // has no room for it, nor a list of a single album.
 func (a *app) coverStack(c *ui.Context, pl *netease.Playlist) {
-	var urls []string
+	var items []stackCover
 	for i := range pl.Tracks {
-		if url := pl.Tracks[i].Album.PicURL; url != "" && !slices.Contains(urls, url) {
-			if urls = append(urls, url); len(urls) == 3 {
-				break
-			}
+		url := pl.Tracks[i].Album.PicURL
+		if url == "" || slices.ContainsFunc(items, func(it stackCover) bool { return it.url == url }) {
+			continue
+		}
+		items = append(items, stackCover{key: a.trackCoverIdentity(&pl.Tracks[i]), url: url})
+		if len(items) == 3 {
+			break
 		}
 	}
-	a.coverStackURLs(c, urls)
+	if !a.stackFits(c) {
+		return // the buttons need the room
+	}
+	a.coverStackItems(c, items)
 }
 
 // coverStackURLs piles the covers of a page's first songs, where there is
 // room for three.
 func (a *app) coverStackURLs(c *ui.Context, urls []string) {
-	w, _ := c.Size()
-	if w-a.sideWidth(w) < 860 {
+	items := make([]stackCover, len(urls))
+	for i, url := range urls {
+		items[i] = stackCover{url: url}
+	}
+	a.coverStackItems(c, items)
+}
+
+func (a *app) coverStackItems(c *ui.Context, items []stackCover) {
+	if a.pageWidth(c) < 860 {
 		return
 	}
-	if len(urls) < 3 {
+	if len(items) < 3 {
 		return
 	}
 	stack := ui.Box(c.Key("stack")).Size(204, 164).Shrink(0).AlignSelf(ui.Center).Label("页面中的封面")
+	if a.motion != motionOff {
+		stack.Transition(ui.ElementTransition{Animation: &motionFade, Colors: true, Enter: &ui.Motion{}, Exit: &ui.Motion{}})
+	}
 	fanned := stack.Hovered()
 	spring := ui.Animation{Spring: ui.SpringOptions{Duration: 460 * time.Millisecond, Bounce: 0.18}}
 	stack.Children(func() {
@@ -413,7 +602,7 @@ func (a *app) coverStackURLs(c *ui.Context, urls []string) {
 			cov := ui.Box(c.Key(i)).Absolute().Right(0).Top(16).Size(132, 132).Radius(14).
 				Opacity(1-0.14*k).Shadow(0, 10, 22, -6, ui.RGBA(0, 0, 0, 0.4))
 			cov.AnimatePose(pose, spring)
-			cov.Children(func() { a.coverFill(c, urls[i], 240, 14) })
+			cov.Children(func() { a.coverFillBox(c, items[i].key, items[i].url, 240, 96, 14) })
 		}
 	})
 }
@@ -425,7 +614,7 @@ func (a *app) listTools(c *ui.Context, tracks, shown []netease.Track) {
 		return
 	}
 	p, v := a.pal, &a.plView
-	ui.Row(c.Key("tools")).Gap(10).AlignItems(ui.Center).Margin(0, 12, 10, 12).Children(func() {
+	ui.Row(c.Key("tools")).MinHeight(32).Gap(10).AlignItems(ui.Center).Margin(0, 12, 10, 12).Children(func() {
 		// An album open counts its own songs (ui_album_open.go).
 		_, open := a.albumOpen()
 		counted := tracks
@@ -437,10 +626,21 @@ func (a *app) listTools(c *ui.Context, tracks, shown []netease.Track) {
 			total += counted[i].Length()
 		}
 		line := fmt.Sprintf("共 %d 首 · %s", len(counted), longTime(total))
+		if all, ok := a.artistSongsInAll(tracks); ok && !open {
+			// How long they play is known once all are loaded.
+			line = fmt.Sprintf("共 %d 首 · 已加载 %d 首", all, len(tracks))
+		}
 		if strings.TrimSpace(v.query) != "" {
 			line = fmt.Sprintf("找到 %d 首", len(shown))
 		}
-		ui.Text(c, line).FontSize(12.5).TextColor(p.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+		count := ui.Text(c, line).FontSize(12.5).TextColor(p.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+		if a.orderable(tracks) != nil {
+			count.Tooltip("拖动歌曲可调整顺序")
+		}
+		if a.route.page == pagePlaylist && a.ordering(a.route.id) {
+			// In its own order, all of it: nothing to search or sort.
+			return
+		}
 		// Back to the song playing is a button floating over the list
 		// (listFloats), as it scrolls out of view.
 		// A playlist's and the downloads' own menus start theirs.
@@ -528,34 +728,116 @@ func (a *app) playlistTop(c *ui.Context) {
 	})
 }
 
-// How the first rows of a list come in, one after another, once it opens.
+// How the visible rows of a list come in, one after another, once it opens.
 const (
-	rowsComing = 14
-	rowStep    = 24 * time.Millisecond
-	rowTime    = 280 * time.Millisecond
+	rowStep   = 24 * time.Millisecond
+	rowTime   = 280 * time.Millisecond
+	rowSpread = 360 * time.Millisecond
+	// rowsWaitMost is how long the rows wait for the list's first layout
+	// before showing without their entrance: a list that is built but not
+	// laid out, as in a minimized window, would otherwise keep them hidden
+	// and ask for frames on end.
+	rowsWaitMost = 250 * time.Millisecond
 )
 
-// listOpened says that the list of this page shows from now on: a cover on
-// its way gets a head start, and back to a list, it is there already.
-func (a *app) listOpened(c *ui.Context) {
-	if a.rowsRoute == a.route {
-		return
+// rowsWaitedOut drops the entrance once the rows have waited for the
+// list's layout too long.
+func (a *app) rowsWaitedOut(c *ui.Context) bool {
+	if a.rowsPending && c.Now().Sub(a.rowsWaited) > rowsWaitMost {
+		a.rowsPending, a.rowsStart, a.rowsCount = false, 0, 0
+		return true
 	}
-	a.rowsRoute, a.rowsAt = a.route, c.Now()
-	switch {
-	case a.pageDir < 0:
-		a.rowsAt = time.Time{}
-	case a.flight.url != "":
-		a.rowsAt = a.rowsAt.Add(180 * time.Millisecond)
-	}
+	return false
 }
 
-// rowIn returns how far row i has come in, from 0 to 1.
+// listOpened prepares the one-time entrance for the tracks visible when this
+// page's list first lays out: a cover on its way gets a head start, and back
+// to a list, it is there already.
+func (a *app) listOpened(c *ui.Context, items []int, grid bool) {
+	if a.rowsRoute != a.route {
+		if len(items) == 0 {
+			return
+		}
+		a.rowsRoute = a.route
+		a.rowsPending, a.rowsStart, a.rowsCount = false, 0, 0
+		if grid || a.pageDir < 0 || a.motion != motionFull {
+			a.rowsAt = time.Time{}
+			return
+		}
+		a.rowsAt = c.Now()
+		if a.flight.url != "" {
+			a.rowsAt = a.rowsAt.Add(180 * time.Millisecond)
+		}
+		// An empty list shown earlier on this route may already have laid out
+		// trackList; reset it so Visible waits for these tracks to lay out.
+		if first, last := a.trackList.Visible(); last >= first {
+			a.trackList = ui.ListState{}
+			a.trackList.Visible()
+		}
+		a.rowsPending, a.rowsWaited = true, c.Now()
+		c.AnimationFrame()
+		return
+	}
+	if !a.rowsPending || a.rowsWaitedOut(c) {
+		return
+	}
+	if grid || len(items) == 0 || a.motion != motionFull {
+		a.rowsPending, a.rowsStart, a.rowsCount = false, 0, 0
+		return
+	}
+	first, last := a.trackList.Visible()
+	if last < first {
+		c.AnimationFrame()
+		return
+	}
+	a.rowsPending = false
+	a.rowsStart, a.rowsCount = visibleTrackRange(items, first, last)
+}
+
+// visibleTrackRange maps trackList's visible row range [first, last] to the
+// contiguous song indices it covers, skipping the header, group titles, and
+// footers.
+func visibleTrackRange(items []int, first, last int) (start, count int) {
+	if last < first || len(items) == 0 {
+		return 0, 0
+	}
+	lo := max(0, first-1)
+	hi := min(len(items)-1, last-1)
+	end := -1
+	for slot := lo; slot <= hi; slot++ {
+		if idx := items[slot]; idx >= 0 {
+			if end < 0 {
+				start = idx
+			}
+			end = idx
+		}
+	}
+	if end < 0 {
+		return 0, 0
+	}
+	return start, end - start + 1
+}
+
+// rowIn returns how far song i has come in, from 0 to 1.
 func (a *app) rowIn(c *ui.Context, i int) float32 {
-	if a.motion != motionFull || i >= rowsComing {
+	if a.motion != motionFull {
 		return 1
 	}
-	t := float32(c.Now().Sub(a.rowsAt)-time.Duration(i)*rowStep) / float32(rowTime)
+	if a.rowsPending && !a.rowsWaitedOut(c) {
+		c.AnimationFrame()
+		return 0
+	}
+	if a.rowsCount <= 0 || i < a.rowsStart || i >= a.rowsStart+a.rowsCount {
+		return 1
+	}
+	intervals := time.Duration(a.rowsCount - 1)
+	step := min(rowStep, rowSpread/max(1, intervals))
+	elapsed := c.Now().Sub(a.rowsAt)
+	if elapsed >= rowTime+intervals*step {
+		a.rowsCount = 0
+		return 1
+	}
+	t := float32(elapsed-time.Duration(i-a.rowsStart)*step) / float32(rowTime)
 	if t >= 1 {
 		return 1
 	}

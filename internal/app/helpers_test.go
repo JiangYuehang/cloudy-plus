@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -20,12 +21,17 @@ func newTestApp() *app {
 		fullHintAt: time.Unix(1, 0),
 	}
 	a.art = newArtCache(func(func()) {})
+	albumCounts = func(int64) (netease.Counts, error) { return netease.Counts{}, os.ErrNotExist }
+	// No chorus is asked of NetEase.
+	songChoruses = func([]int64) (map[int64]netease.Chorus, error) { return nil, os.ErrNotExist }
 	a.pl = player.New(func(func()) {})
 	a.pl.SetVolume(0.5)
 	tagDownload = func(download.Item) bool { return true }
 	a.dl.fixed = true
 	// The songs played on this computer are none, not the developer's.
 	a.recent.loaded = true
+	a.recognized.loaded = true
+	recognizedPath = func() (string, error) { return "", os.ErrNotExist }
 	// The system is not asked, as no app runs: starting at login is off,
 	// and the outputs are none.
 	off := false
@@ -36,9 +42,23 @@ func newTestApp() *app {
 
 // chooseItem clicks through the rows of the menu open, each after the last
 // has shown what it opens.
+// settle lets what is opening grow out of what opened it, as a menu, to
+// where its rows take the pointer.
+func settle(tt *ui.Tester) {
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	tt.Frame()
+}
+
 func chooseItem(tt *ui.Tester, path ...string) error {
-	for _, label := range path {
-		tt.Frame()
+	for i, label := range path {
+		// What the label before opened grows first. The first opens:
+		// it goes at once, as on Now Playing, whose controls rest.
+		if i > 0 {
+			settle(tt)
+		} else {
+			tt.Frame()
+		}
 		if err := tt.Click(label); err != nil {
 			return err
 		}

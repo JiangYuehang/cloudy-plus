@@ -61,6 +61,10 @@ type palette struct {
 	accent    ui.Color
 	onAccent  ui.Color
 	cardShade ui.Color
+	// pane is a pane with no glass, a drawer's or a menu's: the content's
+	// grey, lifted in the dark and dipped in the light, in the color the
+	// listener chose (themeAccent).
+	pane ui.Color
 }
 
 func paletteFor(t *ui.Theme) palette {
@@ -78,6 +82,7 @@ func paletteFor(t *ui.Theme) palette {
 			accent:    ui.Oklch(0.66, 0.2, 22),
 			onAccent:  ui.Hex("#ffffff"),
 			cardShade: ui.RGBA(0, 0, 0, 0.45),
+			pane:      ui.Hex("#232327"),
 		}
 	}
 	return palette{
@@ -92,6 +97,7 @@ func paletteFor(t *ui.Theme) palette {
 		accent:    ui.Oklch(0.6, 0.21, 24),
 		onAccent:  ui.Hex("#ffffff"),
 		cardShade: ui.RGBA(0, 0, 0, 0.16),
+		pane:      ui.Hex("#f6f6f8"),
 	}
 }
 
@@ -141,7 +147,7 @@ func roundButton(c *ui.Context, size float32, color ui.Color, label string) ui.E
 	if b.Hovered() {
 		bg = ui.RGBA(128, 128, 128, 0.14)
 	}
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+	b.Background(b.AnimateColor("bg", bg, motionHover))
 	pose := ui.Pose{}
 	if b.Pressed() {
 		pose.Scale = 0.88
@@ -152,17 +158,7 @@ func roundButton(c *ui.Context, size float32, color ui.Color, label string) ui.E
 
 // pillButton is a rounded button with an icon and a label.
 func pillButton(c *ui.Context, icon *ui.SVG, label string, bg, fg ui.Color) ui.Element {
-	b := ui.ButtonBase(c).Height(36).PaddingX(18).Gap(8).Radius(999).AlignItems(ui.Center).TextColor(fg)
-	fill := bg
-	if b.Hovered() {
-		fill = bg.Mix(ui.RGB(255, 255, 255), 0.12)
-	}
-	b.Background(b.AnimateColor("bg", fill, ui.Animation{Duration: 120 * time.Millisecond}))
-	pose := ui.Pose{}
-	if b.Pressed() {
-		pose.Scale = 0.96
-	}
-	b.AnimatePose(pose, ui.Snappy)
+	b := pillBase(c, bg, fg)
 	b.Children(func() {
 		if icon != nil {
 			ui.Icon(c, icon).Size(14, 14)
@@ -172,11 +168,93 @@ func pillButton(c *ui.Context, icon *ui.SVG, label string, bg, fg ui.Color) ui.E
 	return b
 }
 
+// pillIcon is a pillButton with no words, round, label its tooltip.
+func pillIcon(c *ui.Context, icon *ui.SVG, label string, bg, fg ui.Color) ui.Element {
+	b := pillBase(c, bg, fg).PaddingX(0).Width(36).Justify(ui.Center).Shrink(0).Label(label).Tooltip(label)
+	b.Children(func() { ui.Icon(c, icon).Size(14, 14) })
+	return b
+}
+
+// pillBase is the capsule of a pillButton, with nothing on it yet.
+func pillBase(c *ui.Context, bg, fg ui.Color) ui.Element {
+	b := ui.ButtonBase(c).Height(36).PaddingX(18).Gap(8).Radius(999).AlignItems(ui.Center).TextColor(fg)
+	fill := bg
+	if b.Hovered() {
+		fill = bg.Mix(ui.RGB(255, 255, 255), 0.12)
+	}
+	b.Background(b.AnimateColor("bg", fill, motionHover))
+	pose := ui.Pose{}
+	if b.Pressed() {
+		pose.Scale = 0.96
+	}
+	b.AnimatePose(pose, ui.Snappy)
+	return b
+}
+
+type trackCoverKey struct {
+	account int
+	id      int64
+	local   string
+}
+
+func (a *app) trackCoverIdentity(tr *netease.Track) any {
+	if tr.ID != 0 {
+		return trackCoverKey{account: a.accountGen, id: tr.ID}
+	}
+	if tr.LocalPath != "" {
+		return trackCoverKey{account: a.accountGen, local: tr.LocalPath}
+	}
+	return nil
+}
+
+// coverBitmap fetches url at px and, when hold is true, keeps the element's
+// last displayed artwork while a replacement URL loads. If fallbackPx > 0 and
+// nothing is held yet, an already-cached copy at fallbackPx fills in while px
+// loads.
+func (a *app) coverBitmap(box ui.Element, hold bool, url string, px, fallbackPx int) *ui.Bitmap {
+	art := a.art.get(netease.Sized(url, px), false)
+	bmp := bitmap(art)
+	if !hold {
+		if bmp == nil && fallbackPx > 0 {
+			bmp = bitmap(a.art.peek(netease.Sized(url, fallbackPx)))
+		}
+		return bmp
+	}
+	held := ui.Local(box, "artwork", func() *artwork { return nil })
+	switch {
+	case url == "":
+		*held = nil
+	case bmp != nil:
+		*held = art
+	case bitmap(*held) != nil:
+		bmp = bitmap(*held)
+	case fallbackPx > 0:
+		if small := a.art.peek(netease.Sized(url, fallbackPx)); bitmap(small) != nil {
+			*held = small
+			bmp = small.bmp
+		}
+	}
+	return bmp
+}
+
 // cover shows an artwork, or a placeholder of the same size while it loads.
 func (a *app) cover(c *ui.Context, url string, px int, size, radius float32) ui.Element {
+	return a.coverBox(c, nil, url, px, size, radius)
+}
+
+// trackCover shows a song's cover and keeps its last displayed image while a
+// replacement URL for the same song loads.
+func (a *app) trackCover(c *ui.Context, tr *netease.Track, px int, size, radius float32) ui.Element {
+	return a.coverBox(c, a.trackCoverIdentity(tr), tr.Album.PicURL, px, size, radius)
+}
+
+func (a *app) coverBox(c *ui.Context, key any, url string, px int, size, radius float32) ui.Element {
 	p := a.pal
+	if key != nil {
+		c = c.Key(key)
+	}
 	box := ui.Box(c).Size(size, size).Radius(radius).Center()
-	bmp := bitmap(a.art.get(netease.Sized(url, px), false))
+	bmp := a.coverBitmap(box, key != nil, url, px, 0)
 	in := artIn(box, bmp)
 	if in < 1 {
 		box.Background(p.hover)
@@ -321,64 +399,178 @@ func drawBars(p *ui.Painter, r ui.Rect, st *barState, n int, color ui.Color, min
 // track, with nothing between them, the one chosen raised on a capsule
 // that slides to the next as it changes, its name in the text's own
 // color and weight where the others' are muted. It reports whether
-// the user chose another.
+// the user chose another. It is the app's one segmented control: the
+// settings, the pages' tabs, the effects and the support page all use
+// it (the albums' list/grid switch draws the same with its own glide).
 func (a *app) segmented(c *ui.Context, selected *int, labels ...string) bool {
 	return a.segmentedControl(c, selected, labels, true, nil)
+}
+
+// segment is one segment of a segmented control: its words, or an icon
+// with the words as its name and tooltip.
+type segment struct {
+	label string
+	icon  *ui.SVG
+	tip   string
+}
+
+// The segmented control's measures: a track 30 tall, the capsule inset by
+// 3, both round at the ends (999); an icon's segment is 38 wide.
+const (
+	segHeight = 30
+	segInset  = 3
+	segIconW  = 38
+)
+
+// segmentColors are a segmented control's track, its capsule and a held
+// segment's shade, on dark or on light: the albums' switch has them too.
+func segmentColors(dark bool) (track, capsule, press ui.Color) {
+	if dark {
+		return white.Alpha(0.07), white.Alpha(0.17), white.Alpha(0.07)
+	}
+	return ui.RGBA(0, 0, 0, 0.055), white, ui.RGBA(0, 0, 0, 0.06)
 }
 
 // segmentedControl can hide its selection while another mode plays, and
 // handles a click on the already selected segment as well as a new one.
 func (a *app) segmentedControl(c *ui.Context, selected *int, labels []string, active bool, pick func(int)) bool {
+	segs := make([]segment, len(labels))
+	for i, l := range labels {
+		segs[i] = segment{label: l}
+	}
+	return a.segmentedOf(c, "", selected, segs, active, pick)
+}
+
+// segmentedIcons is a segmented control of icons, named by labels.
+func (a *app) segmentedIcons(c *ui.Context, selected *int, icons []*ui.SVG, labels []string, pick func(int)) bool {
+	segs := make([]segment, len(labels))
+	for i, l := range labels {
+		segs[i] = segment{label: l, icon: icons[i]}
+	}
+	return a.segmentedOf(c, "", selected, segs, true, pick)
+}
+
+// segmentedTips is a segmented control of words, each explained by its tip
+// as the pointer rests on it.
+func (a *app) segmentedTips(c *ui.Context, selected *int, labels, tips []string) bool {
+	segs := make([]segment, len(labels))
+	for i, l := range labels {
+		segs[i] = segment{label: l, tip: tips[i]}
+	}
+	return a.segmentedOf(c, "", selected, segs, true, nil)
+}
+
+// segmentedNamed is a segmented control of words named as a whole, as
+// assistive technology reads it: 歌词文件格式 for LRC / SRT.
+func (a *app) segmentedNamed(c *ui.Context, name string, selected *int, labels ...string) bool {
+	segs := make([]segment, len(labels))
+	for i, l := range labels {
+		segs[i] = segment{label: l}
+	}
+	return a.segmentedOf(c, name, selected, segs, true, nil)
+}
+
+func (a *app) segmentedOf(c *ui.Context, name string, selected *int, segs []segment, active bool, pick func(int)) bool {
 	t := c.Theme()
-	const height, inset, radius = 30, 3, 15
+	const height, inset = segHeight, segInset
 	width := float32(0)
-	for _, l := range labels {
-		w, _ := c.MeasureText(0, ui.Span{Text: l, Size: 13})
+	for _, s := range segs {
+		if s.icon != nil {
+			width = max(width, segIconW)
+			continue
+		}
+		w, _ := c.MeasureText(0, ui.Span{Text: s.label, Size: 13})
 		width = max(width, w+30)
 	}
-	track, capsule, press := ui.RGBA(0, 0, 0, 0.055), ui.RGB(255, 255, 255), ui.RGBA(0, 0, 0, 0.06)
-	if t.Dark {
-		track, capsule, press = ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.17), ui.RGBA(255, 255, 255, 0.07)
-	}
+	track, capsule, press := segmentColors(t.Dark)
 	before := *selected
-	parts := ui.SegmentedBase(c, selected, len(labels))
+	parts := ui.SegmentedBase(c, selected, len(segs))
+	if name != "" {
+		parts.Track.Label(name)
+	}
 	if pick != nil {
 		parts.Track.OnChange(func() { pick(*selected) })
 	}
-	at := parts.Track.AnimateTo("at", float32(*selected), ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.08}})
-	n := len(labels)
+	// Full motion, or full as it was chosen in this very control: the
+	// slide away from it still lifts.
+	liquid := !a.settings.PowerSaver && !a.settings.opaque && (a.motion == motionFull || time.Since(a.mk.fullAt) < 800*time.Millisecond)
+	if a.motion == motionFull {
+		a.mk.fullAt = time.Now()
+	}
+	slide := ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.08}}
+	if liquid {
+		slide = lensSlide
+	}
+	at := parts.Track.AnimateTo("at", float32(*selected), slide)
+	n := len(segs)
 	hasSelection := active && *selected >= 0 && *selected < n
 	dark := t.Dark
-	parts.Track.Height(height).Padding(inset).Radius(radius).Background(track).Draw(func(p *ui.Painter, r ui.Rect) {
+	// lift is how far the capsule has risen into a lens of liquid glass,
+	// as it is held or slides to another segment: it falls back as it
+	// lands.
+	var lift float32
+	held := false
+	parts.Track.Height(height).Padding(inset).Radius(999).Background(track).Draw(func(p *ui.Painter, r ui.Rect) {
 		pill := ui.Rect{X: r.X + inset + at*width, Y: r.Y + inset, W: width, H: r.H - 2*inset}
-		if !hasSelection {
+		if !hasSelection || lift >= 0.999 {
 			return
 		}
+		stay, round := 1-lift, pill.H/2
 		if dark {
-			p.Shadow(pill, radius-inset, 0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.28))
+			p.Shadow(pill, round, 0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.28*stay))
 		} else {
-			p.Shadow(pill, radius-inset, 0, 0.5, 1, 0, ui.RGBA(0, 0, 0, 0.16))
-			p.Shadow(pill, radius-inset, 0, 2, 6, 0, ui.RGBA(0, 0, 0, 0.08))
+			p.Shadow(pill, round, 0, 0.5, 1, 0, ui.RGBA(0, 0, 0, 0.16*stay))
+			p.Shadow(pill, round, 0, 2, 6, 0, ui.RGBA(0, 0, 0, 0.08*stay))
 		}
-		p.Fill(pill, capsule, radius-inset)
+		p.Fill(pill, capsule.Alpha(stay), round)
 	}).Children(func() {
-		for i, l := range labels {
-			seg := parts.Segment(i).Width(width).Height(height - 2*inset).Center().Radius(radius - inset)
+		for i, s := range segs {
+			seg := parts.Segment(i).Width(width).Height(height - 2*inset).Center().Radius(999).Label(s.label)
+			if s.icon != nil {
+				seg.Tooltip(s.label)
+			} else if s.tip != "" {
+				seg.Tooltip(s.tip)
+			}
 			if pick != nil {
 				seg.OnClick(func() { pick(i) })
 			}
 			on := hasSelection && i == *selected
-			if seg.Pressed() && !on {
-				seg.Background(press)
+			if i == *selected && *selected != before {
+				a.mk.segAt = seg.Bounds()
 			}
+			bg := ui.Transparent
+			if seg.Pressed() && !on {
+				bg = press
+			}
+			seg.Background(seg.AnimateColor("bg", bg, motionHover))
 			color, weight := t.Text.Alpha(0.62), 400
 			if on {
 				color, weight = t.Text, 600
 			} else if seg.Hovered() {
 				color = t.Text
 			}
-			seg.Children(func() { ui.Text(c, l).FontSize(13).FontWeight(weight).TextColor(color).SingleLine() })
+			color = seg.AnimateColor("ink", color, motionHover)
+			seg.Children(func() {
+				if s.icon != nil {
+					ui.Icon(c, s.icon).Size(15, 15).TextColor(color)
+					return
+				}
+				ui.Text(c, s.label).FontSize(13).FontWeight(weight).TextColor(color).SingleLine()
+			})
+			if on && seg.Pressed() {
+				held = true
+			}
 		}
+		if !liquid {
+			return
+		}
+		lift = lensLift(parts.Track, at, float32(*selected), held)
+		if !hasSelection || lift <= 0.01 {
+			return
+		}
+		// The lens: larger than the capsule, the names under it bent
+		// through it.
+		a.liquidLens(c, "lens", ui.Rect{X: inset + at*width, Y: inset, W: width, H: height - 2*inset}, lift, 0.1, 0.2)
 	})
 	return *selected != before
 }

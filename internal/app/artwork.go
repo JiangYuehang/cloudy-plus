@@ -18,18 +18,28 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"netease-music-mygo/internal/netease"
+	"netease-music-mygo/internal/scene"
 )
 
 // artwork is a cover, decoded and ready to draw, with what the player
 // derives from it: its color, and a blurred copy to fill a backdrop.
 type artwork struct {
 	bmp      *ui.Bitmap
+	sticker  *stickerAnimation
 	backdrop *ui.Bitmap
 	tint     ui.Color // the cover's most vivid color
-	failed   bool
-	retryAt  time.Time // a failed request can be tried again after this time
-	used     time.Time // when it was last asked for
-	size     int       // the bytes it keeps: its data, and the backdrop's pixels
+	// light is how light the cover is on the whole, 0 black to 1 white,
+	// for a cover with a backdrop: a dark one is lifted on a light page.
+	light float32
+	// palette is what the cover is made of, its ground first
+	// (coverPalette), for Now Playing's covers, which have a backdrop.
+	palette []ui.Color
+	// scene is what 换景 sees of it, for a cover with a backdrop.
+	scene   scene.Cover
+	failed  bool
+	retryAt time.Time // a failed request can be tried again after this time
+	used    time.Time // when it was last asked for
+	size    int       // the bytes it keeps: its data, and the backdrop's pixels
 }
 
 // artCache loads covers on goroutines and keeps them, up to artLimit
@@ -48,13 +58,19 @@ type artCache struct {
 	now   func() time.Time
 	size  int // the bytes the covers in art keep
 	limit int
+	// adds counts the covers put in, for sweepGone to look now and then.
+	adds int
+	// disk keeps the bytes fetched, for them to come back without the
+	// network (art_disk.go); nil keeps none.
+	disk *artDisk
 }
 
 // artLimit is how many bytes of covers the cache keeps. A cover keeps its
 // data, some 50–100 KB for Now Playing's and a few for a row's, so this
-// is thousands: going back to a page shows its covers as they were,
-// however long ago it showed them, rather than loading them again.
-const artLimit = 64 << 20
+// is still a thousand or more: going back to a page shows its covers as
+// they were rather than loading them again. Hidden to the tray, the cache
+// keeps only hiddenArtLimit (see releaseHidden).
+const artLimit = 32 << 20
 
 func newArtCache(post func(func())) *artCache {
 	return &artCache{art: map[string]*artwork{}, gone: map[string]weak.Pointer[artwork]{}, busy: map[string]bool{}, sem: make(chan struct{}, 8), post: post, now: time.Now, limit: artLimit}
@@ -64,29 +80,60 @@ func newArtCache(post func(func())) *artCache {
 // covers take more than the limit, down to three quarters of it, so that
 // it sorts them seldom. Those showing were asked for last, and stay.
 func (c *artCache) add(key string, a *artwork) {
+	// The covers let go of are swept now and then, not only once the cache
+	// is over its limit: browsing for hours leaves thousands of them.
+	if c.adds++; c.adds%32 == 0 {
+		c.sweepGone()
+	}
+	if old, ok := c.art[key]; ok {
+		c.size -= old.size
+	}
 	c.art[key] = a
 	c.size += a.size
 	if c.size <= c.limit {
 		return
 	}
-	for key, p := range c.gone {
-		if p.Value() == nil {
-			delete(c.gone, key)
-		}
-	}
+	c.trim(c.limit * 3 / 4)
+}
+
+// trim drops the covers asked for least recently until those kept take
+// no more than target bytes.
+func (c *artCache) trim(target int) {
+	c.sweepGone()
 	keys := make([]string, 0, len(c.art))
 	for key := range c.art {
 		keys = append(keys, key)
 	}
 	slices.SortFunc(keys, func(x, y string) int { return c.art[x].used.Compare(c.art[y].used) })
 	for _, key := range keys {
-		if c.size <= c.limit*3/4 {
+		if c.size <= target {
 			break
 		}
 		a := c.art[key]
 		delete(c.art, key)
 		c.size -= a.size
 		c.gone[key] = weak.Make(a)
+	}
+}
+
+// sweepGone drops the covers let go of that nothing holds any more.
+func (c *artCache) sweepGone() {
+	for key, p := range c.gone {
+		if p.Value() == nil {
+			delete(c.gone, key)
+		}
+	}
+}
+
+// letGo stops keeping the covers at keys, as the view that asked for them
+// goes: they stay found only while something else still holds them.
+func (c *artCache) letGo(keys map[string]bool) {
+	for key := range keys {
+		if a, ok := c.art[key]; ok {
+			delete(c.art, key)
+			c.size -= a.size
+			c.gone[key] = weak.Make(a)
+		}
 	}
 }
 
@@ -101,11 +148,21 @@ func (c *artCache) peek(url string) *artwork {
 
 // get returns the cover at url, or nil while it loads.
 func (c *artCache) get(url string, backdrop bool) *artwork {
+	return c.getArtwork(url, backdrop, false, false)
+}
+
+func (c *artCache) getSticker(url string, animate bool) *artwork {
+	return c.getArtwork(url, false, true, animate)
+}
+
+func (c *artCache) getArtwork(url string, backdrop, sticker, animate bool) *artwork {
 	if url == "" {
 		return nil
 	}
 	key := url
-	if backdrop {
+	if animate {
+		key += "#sticker"
+	} else if backdrop {
 		key += "#backdrop"
 	}
 	now := c.now()
@@ -131,16 +188,8 @@ func (c *artCache) get(url string, backdrop bool) *artwork {
 	c.busy[key] = true
 	go func() {
 		c.sem <- struct{}{}
-		bmp, img, size, err := loadArt(url)
+		a, err := loadArtVia(c.disk, url, backdrop, sticker, animate)
 		<-c.sem
-		var blurred *image.RGBA
-		var tint ui.Color
-		if err == nil {
-			tint = dominantColor(img)
-			if backdrop {
-				blurred = blurImage(img)
-			}
-		}
 		c.post(func() {
 			delete(c.busy, key)
 			if err != nil {
@@ -148,15 +197,13 @@ func (c *artCache) get(url string, backdrop bool) *artwork {
 				c.add(key, &artwork{failed: true, used: now, retryAt: now.Add(artRetry)})
 				return
 			}
-			a := &artwork{bmp: bmp, tint: tint, used: c.now(), size: size}
-			if blurred != nil {
-				a.backdrop = ui.NewBitmap(blurred)
-				a.size += len(blurred.Pix)
-			}
+			a.used = c.now()
 			c.add(key, a)
 			// Shown by the frame post draws, the cover drops its pixels,
 			// which its data decodes again if they are needed.
-			time.AfterFunc(artRelease, func() { mygo.RunOnMain(bmp.ReleasePixels) })
+			if a.sticker == nil {
+				time.AfterFunc(artRelease, func() { mygo.RunOnMain(a.bmp.ReleasePixels) })
+			}
 		})
 	}()
 	return nil
@@ -164,24 +211,63 @@ func (c *artCache) get(url string, backdrop bool) *artwork {
 
 // artRelease is how long a cover keeps its pixels once loaded: past the
 // frame that first shows it, and the smaller copies it shows from there.
-const artRelease = 2 * time.Second
+// Longer, a fast scroll through a long list keeps megabytes of pixels.
+const artRelease = time.Second
 
 // Failed covers retry after a short backoff, rather than remaining blank
 // until restart or making a new request on every frame while offline.
 const artRetry = 30 * time.Second
 
-// loadArt fetches the cover at url, as a bitmap to draw and an image to
-// measure, with the bytes of its data.
-func loadArt(url string) (*ui.Bitmap, image.Image, int, error) {
-	b, err := netease.Fetch(url)
-	if err != nil {
-		return nil, nil, 0, err
+func loadArt(url string, backdrop, sticker, animate bool) (*artwork, error) {
+	return loadArtVia(nil, url, backdrop, sticker, animate)
+}
+
+// loadArtVia is loadArt, reading the bytes from disk if it keeps them,
+// and keeping those it fetches.
+func loadArtVia(disk *artDisk, url string, backdrop, sticker, animate bool) (*artwork, error) {
+	var limit int64
+	if sticker {
+		limit = stickerInputLimit
+	}
+	b, kept := disk.read(url)
+	if !kept {
+		var err error
+		if b, err = netease.FetchLimited(url, limit); err != nil {
+			return nil, err
+		}
+	}
+	a, err := artOf(b, url, backdrop, sticker, animate)
+	if err == nil && !kept {
+		disk.write(url, b)
+	}
+	return a, err
+}
+
+// artOf makes the artwork of b, the bytes of the picture at url.
+func artOf(b []byte, url string, backdrop, sticker, animate bool) (*artwork, error) {
+	if animate {
+		return decodeStickerArt(b)
+	}
+	if sticker && isWebPSticker(b) {
+		return decodeWebPStickerFrames(b, 1)
 	}
 	if _, n := netease.LocalSize(url); n > 0 {
 		b = thumbnail(b, n)
 	}
 	bmp, img, err := decodeArt(b)
-	return bmp, img, len(b), err
+	if err != nil {
+		return nil, err
+	}
+	a := &artwork{bmp: bmp, tint: dominantColor(img), size: len(b)}
+	if backdrop {
+		blurred := blurImage(img)
+		a.backdrop = ui.NewBitmap(blurred)
+		a.size += len(blurred.Pix)
+		a.palette = coverPalette(img)
+		a.light = meanLight(img)
+		a.scene = scene.CoverOf(img)
+	}
+	return a, nil
 }
 
 // thumbnail makes a local cover, b, no larger than n pixels across, as the
@@ -189,7 +275,12 @@ func loadArt(url string) (*ui.Bitmap, image.Image, int, error) {
 // quickly as a row comes back into view. Already small, or not a picture
 // it reads, it stays as it is.
 func thumbnail(b []byte, n int) []byte {
-	img, _, err := image.Decode(bytes.NewReader(stillCover(b)))
+	still := stillCover(b)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(still))
+	if err != nil || cfg.Width <= n && cfg.Height <= n {
+		return b
+	}
+	img, _, err := image.Decode(bytes.NewReader(still))
 	if err != nil {
 		return b
 	}
@@ -213,7 +304,7 @@ func thumbnail(b []byte, n int) []byte {
 // decodeArt decodes a cover twice: as a bitmap, which keeps the data to
 // decode its pixels again after it drops them, and as an image.
 func decodeArt(b []byte) (*ui.Bitmap, image.Image, error) {
-	b = stillCover(b)
+	b = stripPNGAlphaTransparency(stillCover(b))
 	img, _, err := image.Decode(bytes.NewReader(b))
 	if err != nil {
 		return nil, nil, err
@@ -235,9 +326,7 @@ func decodeImage(b []byte) (image.Image, error) {
 	return img, err
 }
 
-// stillCover returns the data of a cover that the decoders read. Some
-// covers are animated WebP, whatever their name says, which they cannot:
-// those show their first frame.
+// stillCover prepares an image for the standard decoders, which show one frame.
 func stillCover(b []byte) []byte {
 	if still := firstWebPFrame(b); still != nil {
 		return still
@@ -310,10 +399,25 @@ func firstWebPFrame(b []byte) []byte {
 	}
 }
 
+// meanLight is how light img is on the whole, 0 black to 1 white.
+func meanLight(img image.Image) float32 {
+	small := shrink(img, 16)
+	sum, n := 0.0, 0
+	for i := 0; i < len(small.Pix); i += 4 {
+		sum += luminance(ui.RGB(small.Pix[i], small.Pix[i+1], small.Pix[i+2]))
+		n++
+	}
+	if n == 0 {
+		return 0.5
+	}
+	return float32(sum / float64(n))
+}
+
 // shrink averages img down to n×n pixels.
 func shrink(img image.Image, n int) *image.RGBA {
 	b := img.Bounds()
 	out := image.NewRGBA(image.Rect(0, 0, n, n))
+	fast, _ := img.(image.RGBA64Image)
 	for y := range n {
 		for x := range n {
 			x0, x1 := b.Min.X+x*b.Dx()/n, b.Min.X+(x+1)*b.Dx()/n
@@ -321,8 +425,14 @@ func shrink(img image.Image, n int) *image.RGBA {
 			var r, g, bl, cnt uint32
 			for yy := y0; yy < max(y1, y0+1); yy += max(1, (y1-y0)/4) {
 				for xx := x0; xx < max(x1, x0+1); xx += max(1, (x1-x0)/4) {
-					cr, cg, cb, _ := img.At(xx, yy).RGBA()
-					r, g, bl, cnt = r+cr>>8, g+cg>>8, bl+cb>>8, cnt+1
+					if fast != nil {
+						p := fast.RGBA64At(xx, yy)
+						r, g, bl = r+uint32(p.R>>8), g+uint32(p.G>>8), bl+uint32(p.B>>8)
+					} else {
+						cr, cg, cb, _ := img.At(xx, yy).RGBA()
+						r, g, bl = r+cr>>8, g+cg>>8, bl+cb>>8
+					}
+					cnt++
 				}
 			}
 			out.SetRGBA(x, y, color.RGBA{uint8(r / cnt), uint8(g / cnt), uint8(bl / cnt), 255})

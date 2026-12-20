@@ -34,7 +34,7 @@ func TestSongMenuCopies(t *testing.T) {
 		if err := tt.Click("更多"); err != nil {
 			t.Fatal(err)
 		}
-		tt.Frame()
+		settle(tt)
 		if err := tt.Click(c.item); err != nil {
 			t.Fatalf("%v; the view shows %q", err, tt.Texts())
 		}
@@ -65,10 +65,15 @@ func TestSongMenuPlaylists(t *testing.T) {
 	if err := tt.Click("更多"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	if err := tt.Click("添加到歌单"); err != nil {
-		t.Fatal(err)
+	settle(tt)
+	// The menu's row, under 下载歌词: by the heart, Now Playing has a
+	// button of the same name (#403), which comes first.
+	above, ok1 := tt.Find("下载到本机")
+	lyrics, ok2 := tt.Find("下载歌词")
+	if !ok1 || !ok2 {
+		t.Fatalf("the menu shows %q", tt.Texts())
 	}
+	tt.ClickAt(lyrics.X+lyrics.W/2, lyrics.Y+lyrics.H/2+(lyrics.Y-above.Y))
 	tt.Frame()
 	if !tt.HasText("钢琴曲") || tt.HasText("复制歌名") {
 		t.Errorf("the playlists are not all it shows: %q", tt.Texts())
@@ -134,6 +139,35 @@ func TestPlayerBarDetailsMenu(t *testing.T) {
 		if !slices.Contains(tt.Texts(), label) {
 			t.Fatalf("the details menu has no %s: %q", label, tt.Texts())
 		}
+	}
+}
+
+// The player bar's details menu takes the theme, as the bar's other menus
+// do, and so does Now Playing's (the user, 1.3.7-test.6).
+func TestPlayerBarDetailsMenuTakesTheTheme(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.pl.Cue([]netease.Track{{ID: 7, Name: "宝船", Artists: []netease.Artist{{Name: "DOUDOU"}}, Duration: 200000}})
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	if a.pal.dark {
+		t.Fatal("the test app is not in the light theme")
+	}
+	if err := tt.Click("歌曲详情"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.menu.open || a.menu.onDark {
+		t.Fatalf("the bar's details menu: open %v, dark %v; want open and light", a.menu.open, a.menu.onDark)
+	}
+
+	a, tt = coverMenuApp(true)
+	if err := tt.Click("更多"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.menu.open || a.menu.onDark {
+		t.Fatalf("Now Playing's menu: open %v, dark %v; want open and light", a.menu.open, a.menu.onDark)
 	}
 }
 

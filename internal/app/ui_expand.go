@@ -45,6 +45,8 @@ type flightSpot struct {
 	cover, title, scrub, play ui.Rect
 	radius                    float32  // of the cover
 	tilt                      ui.Point // the cover's current depth tilt
+	glare                     ui.Point // the cover's current glare center
+	shine                     float32  // the cover's current glare opacity
 	track, fill, smoke        ui.Color // of the progress
 }
 
@@ -72,6 +74,14 @@ func (a *app) npFlying() bool {
 	return a.motion == motionFull && a.npK > 0 && a.npK < 1 && a.barSpot.cover.W > 0 && a.npSpot.cover.W > 0
 }
 
+// npTitleFlying reports whether flights owns the song title this frame.
+// Antialiased glyphs thicken and flash if both the flying title and the
+// resting title paint over each other during the handover, so ownership
+// switches cleanly where the two coincide.
+func (a *app) npTitleFlying() bool {
+	return a.npFlying() && a.npK > flightTouch && a.npK < 1-flightTouch && a.barSpot.title.W > 0 && a.npSpot.title.W > 0
+}
+
 // flights draws what stays through Now Playing opening, at k of the way from
 // the bar, over the view: the cover, the title, the progress and the play
 // button. They are the same things going somewhere else, which is what ties
@@ -84,7 +94,10 @@ func (a *app) flights(c *ui.Context, tr *netease.Track, k float32) {
 		return
 	}
 	from, to := a.barSpot, a.npSpot
-	ink := a.pal.text.Mix(white, k)
+	// Match Now Playing's dark backdrop fade-in (easeRange(k, 0, 0.3)) so the
+	// title and play button reach white as soon as the backdrop is opaque,
+	// instead of shifting from gray to white after arriving in the view.
+	ink := a.pal.text.Mix(white, easeRange(k, 0, 0.3))
 	shown := easeRange(k, 0, flightTouch) * (1 - easeRange(k, 1-flightTouch, 1))
 	// The cover stands smaller while paused, and larger under the pointer.
 	s := a.npCoverScale
@@ -101,17 +114,25 @@ func (a *app) flights(c *ui.Context, tr *netease.Track, k float32) {
 		// Unwinding the short way, from however the record stood.
 		box.Rotate(float32(math.Remainder(float64(a.spin.at(c.Now())), 360)) * (1 - k))
 	}
+	if tx, ty := to.tilt.X*k, to.tilt.Y*k; math.Abs(float64(tx))+math.Abs(float64(ty)) > 0.05 {
+		box.RotateX(tx).RotateY(ty).Perspective(900 * max(s, 0.1))
+	}
 	if bmp == nil {
 		box.Background(white.Alpha(0.08))
 	}
-	box.Children(func() { artImage(c, bmp, radius, 1) })
-	if to.title.W > 0 {
+	box.Children(func() {
+		artImage(c, bmp, radius, 1)
+		if glare := to.shine * k; glare > 0.01 && to.cover.W > 0 && to.cover.H > 0 {
+			drawCoverGlare(c, to.glare.X*cover.W/to.cover.W, to.glare.Y*cover.H/to.cover.H, radius, glare)
+		}
+	})
+	if a.npTitleFlying() {
 		t := lerpRect(from.title, to.title, k)
 		s := lerp(13.5/22, 1, k)
 		// As wide as it is where it is, for it to break off as it does there.
 		title := ui.Text(c.Key("fly-title"), tr.Name).Absolute().Left(t.X).Top(t.Y).Width(t.W/s).FontSize(22).
-			LetterSpacing(lerp(0, -0.3, k)).SingleLine().TextColor(ink).Opacity(shown).TransformOrigin(0, 0).Scale(s, s)
-		if k < 0.5 {
+			LetterSpacing(lerp(0, -0.3, k)).SingleLine().TextColor(ink).TransformOrigin(0, 0).Scale(s, s)
+		if k < 0.3 {
 			title.FontWeight(600)
 		} else {
 			title.FontWeight(700)
@@ -151,17 +172,21 @@ func (a *app) npFlightShadow(c *ui.Context, k float32) {
 	if a.spins() {
 		shadow.Rotate(float32(math.Remainder(float64(a.spin.at(c.Now())), 360)) * (1 - k))
 	}
-	if math.Abs(float64(to.tilt.X))+math.Abs(float64(to.tilt.Y)) > 0.05 {
-		shadow.RotateX(to.tilt.X).RotateY(to.tilt.Y).Perspective(900)
+	if tx, ty := to.tilt.X*k, to.tilt.Y*k; math.Abs(float64(tx))+math.Abs(float64(ty)) > 0.05 {
+		shadow.RotateX(tx).RotateY(ty).Perspective(900)
 	}
 	shadow.AnimatePose(ui.Pose{Scale: s}, ui.Animation{Spring: ui.SpringOptions{Duration: 600 * time.Millisecond, Bounce: 0.25}})
 }
 
-// flyScrub draws the progress on its way at r, as a scrubber draws it.
+// flyScrub draws the progress on its way at r, as a scrubber draws it,
+// choruses and all: they go with it from the player bar to Now Playing and
+// back, stretching as it does, rather than leave with the bar and show up
+// on Now Playing once it is there (#94).
 func (a *app) flyScrub(c *ui.Context, r ui.Rect, track, fill, smoke ui.Color, k, shown float32) {
 	track = flyScrubTrack(track, k)
 	pl, st := a.pl, &a.npScrub
 	dur := pl.Duration().Seconds()
+	choruses, chorusSince := a.choruses(c.Now())
 	at := float32(0)
 	if dur > 0 {
 		at = float32(pl.Position().Seconds() / dur)
@@ -177,6 +202,20 @@ func (a *app) flyScrub(c *ui.Context, r ui.Rect, track, fill, smoke ui.Color, k,
 		p.Fill(ui.Rect{X: b.X, Y: y, W: b.W, H: thick}, track, thick/2)
 		if got, ok := pl.Downloaded(); ok && float32(got) < 1 {
 			p.Fill(ui.Rect{X: b.X, Y: y, W: b.W * float32(got), H: thick}, track, thick/2)
+		}
+		st.flownChoruses = 0
+		if len(choruses) > 0 {
+			in := a.chorusAlpha(chorusSince, p.Now())
+			if in < 1 {
+				p.AnimationFrame()
+			}
+			in *= flyChorusIn(k, 0.34*in) // drawChorus washes at 0.34 of in
+			for _, ch := range choruses {
+				if x0, x1, ok := chorusSpan(ch, b.X, b.W, dur); ok {
+					drawChorus(p, x0, x1, y, thick, chorusColor(fill, smoke), in, 0)
+					st.flownChoruses++
+				}
+			}
 		}
 		played := ui.Rect{X: b.X, Y: y, W: max(thick, head-b.X), H: thick}
 		if st.lamp {
@@ -203,6 +242,17 @@ func flyScrubTrack(track ui.Color, k float32) ui.Color {
 	return track.Alpha((1 - land) / (1 - float32(track.A)/255*land))
 }
 
+// flyChorusIn keeps the choruses of the flight, a faint, as faint as they
+// are while the scrubber at either end, which draws them too, takes over:
+// the two together make a, not more, as flyScrubTrack keeps the track.
+func flyChorusIn(k, a float32) float32 {
+	land := max(easeRange(k, 1-flightEnd, 1-flightTouch), 1-easeRange(k, flightTouch, flightEnd))
+	if land >= 1 {
+		return 0
+	}
+	return (1 - land) / (1 - a*land)
+}
+
 // flown hides e, what stays in the view, until the flight that draws it is
 // about to land on it.
 func (a *app) flown(e ui.Element) {
@@ -223,7 +273,7 @@ func (a *app) lifted(e ui.Element) {
 // them.
 func pageLevel(r route) int {
 	switch r.page {
-	case pagePlaylist, pageArtist, pageAlbum, pageUser, pagePodcast, pageStyle:
+	case pagePlaylist, pageArtist, pageAlbum, pageUser, pagePodcast, pageStyle, pageHistoryDaily:
 		return 1
 	}
 	return 0
@@ -249,19 +299,28 @@ func (a *app) pageMotion(page ui.Element) {
 			in.Y = 10
 		}
 	}
-	page.Transition(ui.ElementTransition{Animation: &motionPage, Enter: in})
+	// Its size follows the window and the comments' drawer at once: eased
+	// again, the page ran behind the drawer it makes room for.
+	page.Transition(ui.ElementTransition{Animation: &motionPage, Colors: true, Enter: in})
 }
 
-// paneMotion grows a pane from its transform origin, what opened it.
-func (a *app) paneMotion(panel ui.Element) {
-	if a.motion == motionOff {
-		return
+// scalingBody holds what is in a dialog's panel. While the panel grows in,
+// it is painted once into a layer that the panel's scale only moves: the
+// clips of the scrolling, rounded and inset parts under a scale were drawn
+// on the CPU at every frame, and opening the settings stuttered (#20). The
+// panel keeps its glass, which sees through as it goes. Flying out of what
+// opened it, the content shows once the glass has come some way.
+func (a *app) scalingBody(c *ui.Context, fn func()) {
+	body := ui.Column(c.Key("scaling-body")).Grow(1).MinHeight(0).AlignItems(ui.Stretch)
+	if a.dialogScaling {
+		body.Cache()
 	}
-	scale := float32(0.86)
-	if a.motion == motionLite {
-		scale = 1
+	if a.dialogFlying {
+		if f := smoothstep(0.15, 0.6, a.dialogFlyK); f < 1 {
+			body.Opacity(f)
+		}
 	}
-	panel.Transition(ui.ElementTransition{Animation: &motionPane, Enter: &ui.Motion{Scale: scale}, Exit: &ui.Motion{Scale: 0.97}})
+	body.Children(fn)
 }
 
 // dialog is DialogBase coming and going. A panel is as new as the backdrop it
@@ -270,28 +329,107 @@ func (a *app) paneMotion(panel ui.Element) {
 // by its color, dim at most, not its opacity: that would take the panel with
 // it, whose glass would see nothing through it until the last frame.
 func (a *app) dialog(c *ui.Context, key string, dim float32, open *bool, fn func(panel ui.Element)) {
-	stage := ui.Box(c.Key(key+"-stage")).Absolute().Size(0, 0).PassThrough()
-	k := b2f(*open)
-	if a.motion != motionOff {
-		k = clamp01(stage.AnimateTo("in", k, motionPane))
+	a.dialogProgress(c, key, dim, open, func(panel ui.Element, _ float32, _ bool) { fn(panel) })
+}
+
+// Progress belongs to the same channel that paints the dialog. The result
+// reports whether the panel was built, including during its exit. A dialog
+// opened from a control (growFrom with its key) flies out of it, its glass
+// growing as it goes, and back into it as it closes.
+func (a *app) dialogProgress(c *ui.Context, key string, dim float32, open *bool, fn func(panel ui.Element, progress float32, dismissed bool)) bool {
+	from, fromR, fly := a.growSource(key, *open)
+	fly = fly && a.motion == motionFull
+	var k float32
+	if fly {
+		if g := a.growKeep(key); *open && !g.laid {
+			k = a.growHold(c, key)
+		} else {
+			k = a.growK(c, key, *open, growOpen)
+		}
+	} else {
+		k = a.paneProgress(c, key, *open, a.growKeep(key).edge)
 	}
-	if k == 0 && !*open {
-		return
+	if k <= 0 && !*open || fly && k <= growGone && !*open {
+		return false
 	}
+	a.dialogsUp++
 	shown := true
 	ui.DialogBase(c.Key(key), &shown, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, dim*k))
-		fn(panel)
-		if k < 1 {
-			panel.Opacity(k)
-			if a.motion == motionFull {
-				s := lerp(0.92, 1, k)
-				panel.Scale(s, s)
+		backdrop.Background(ui.RGBA(0, 0, 0, dim*clamp01(k)))
+		a.dialogScaling = k < 1 && a.motion == motionFull || fly && (k < 0.999 || k > 1.001)
+		a.dialogFlying, a.dialogFlyK = fly, k
+		fn(panel, clamp01(k), !shown)
+		a.dialogScaling, a.dialogFlying = false, false
+		if fly {
+			if panel.LayoutBounds().W > 0 {
+				a.growKeep(key).laid = true
 			}
+			flyPanel(panel, from, fromR, k, *open)
+		} else {
+			a.stylePaneProgress(panel, k)
 		}
 	})
 	if !shown {
 		*open = false
+	}
+	return true
+}
+
+// flyPanel moves panel, k of the way out of from, rounded by fromR: scaled
+// from the size that covers from to its own, its middle from from's to its
+// place, its corners as round as from's at the start, its glass coming in
+// first. It goes from the layout's box the frame before, which a panel
+// opening has none of yet: then it does not show.
+func flyPanel(panel ui.Element, from ui.Rect, fromR, k float32, open bool) {
+	full := panel.LayoutBounds()
+	if full.W <= 0 || full.H <= 0 {
+		panel.Opacity(0)
+		return
+	}
+	if k >= 1 && k < 1.0005 {
+		return
+	}
+	s0 := min(max(from.W/full.W, from.H/full.H, 0.06), 1)
+	s := lerp(s0, 1, k)
+	t := 1 - k
+	dx := (from.X + from.W/2 - full.X - full.W/2) * t
+	dy := (from.Y + from.H/2 - full.Y - full.H/2) * t
+	panel.TransformOrigin(0.5, 0.5).Scale(s, s).Translate(dx, dy)
+	// The corners as round, on screen, as from's, then the panel's own.
+	if r := lerp(fromR, 26, clamp01(k)) / s; s < 1 {
+		panel.Radius(min(r, min(full.W, full.H)/2))
+	}
+	// Opening, it shows at once, a chip of glass over what opened it, for
+	// the click to be answered as the panel's first frame is drawn; going,
+	// it fades out of sight as it reaches it.
+	f := smoothstep(0, 0.2, k)
+	if open {
+		f = 0.35 + 0.65*f
+	}
+	if f < 1 {
+		panel.Opacity(f)
+	}
+}
+
+func (a *app) paneProgress(c *ui.Context, key string, open bool, again ...bool) float32 {
+	stage := ui.Box(c.Key(key+"-stage")).Absolute().Size(0, 0).PassThrough()
+	if len(again) > 0 && again[0] {
+		stage.Jump("in", 0) // opening again, from closed, not where it was left
+	}
+	k := b2f(open)
+	if a.motion != motionOff {
+		k = clamp01(stage.AnimateTo("in", k, motionPane))
+	}
+	return k
+}
+
+func (a *app) stylePaneProgress(panel ui.Element, k float32) {
+	if k < 1 {
+		panel.Opacity(k)
+		if a.motion == motionFull {
+			s := lerp(0.92, 1, k)
+			panel.Scale(s, s)
+		}
 	}
 }
 
@@ -526,6 +664,15 @@ func (a *app) navRowContent(c *ui.Context, button ui.Element, selected bool, pad
 	})
 }
 
+// navMotion is how the pill goes, and the colors of the rows it goes
+// between with it.
+func navMotion(level int) ui.Animation {
+	if level == motionFull {
+		return motionPane
+	}
+	return motionHover
+}
+
 // navPill is that pill, which slides from the page chosen before.
 func (a *app) navPill(c *ui.Context) {
 	alpha := float32(0.12)
@@ -534,7 +681,8 @@ func (a *app) navPill(c *ui.Context) {
 	}
 	pill := ui.Box(c.Key("nav-pill")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(8).PassThrough().Background(a.pal.accent.Alpha(alpha))
 	if a.motion == motionFull {
-		pill.Transition(ui.ElementTransition{Animation: &motionPane, Match: navPillMatch{}})
+		anim := navMotion(a.motion)
+		pill.Transition(ui.ElementTransition{Animation: &anim, Match: navPillMatch{}})
 	}
 }
 

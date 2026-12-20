@@ -20,9 +20,13 @@ import (
 // Song is a file of the listener's folder, as its tags describe it, or as
 // its name does when it has none.
 type Song struct {
-	Path        string
-	Title       string
-	Artist      string
+	Path   string
+	Title  string
+	Artist string
+	// AlbumArtist is the artist of the whole album, as TPE2 or ALBUMARTIST
+	// name it: one for all its songs, where Artist names each song's
+	// guests too (#347). Artist falls back to it.
+	AlbumArtist string
 	Album       string
 	Duration    time.Duration
 	Picture     []byte
@@ -92,8 +96,7 @@ func Paths(dir string) ([]string, error) {
 		if d.IsDir() {
 			return nil
 		}
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".mp3", ".flac":
+		if Playable(filepath.Ext(path)) {
 			paths = append(paths, path)
 		}
 		return nil
@@ -125,8 +128,22 @@ func Read(path string) (*Song, error) {
 		readMP3(f, info.Size(), s)
 	case ".flac":
 		readFLAC(f, info.Size(), s)
+	case ".wav":
+		readWAV(f, info.Size(), s)
+	case ".m4a", ".m4b":
+		readMP4(f, info.Size(), s)
+	case ".aac":
+		readADTS(f, info.Size(), s)
+	case ".dsf":
+		readDSF(f, info.Size(), s)
+	case ".dff":
+		readDFF(f, info.Size(), s)
+	case ".aif", ".aiff", ".aifc":
+		readAIFF(f, info.Size(), s)
+	case ".wma":
+		readWMA(f, info.Size(), s)
 	default:
-		return nil, fmt.Errorf("local: %s is not an MP3 or a FLAC", path)
+		return nil, fmt.Errorf("local: %s is not a song the player plays", path)
 	}
 	infer(s)
 	return s, nil
@@ -135,7 +152,8 @@ func Read(path string) (*Song, error) {
 // infer fills what the tags left empty from the file's name.
 func infer(s *Song) {
 	s.Title = strings.TrimSpace(s.Title)
-	s.Artist = strings.TrimSpace(s.Artist)
+	s.AlbumArtist = strings.TrimSpace(s.AlbumArtist)
+	s.Artist = first(strings.TrimSpace(s.Artist), s.AlbumArtist)
 	s.Album = strings.TrimSpace(s.Album)
 	base := strings.TrimSpace(strings.TrimSuffix(filepath.Base(s.Path), filepath.Ext(s.Path)))
 	if s.Title == "" {
@@ -261,7 +279,7 @@ func readID3v2(b []byte, s *Song) {
 		case "TALB", "TAL":
 			s.Album = first(s.Album, id3Text(body))
 		case "TPE2", "TP2":
-			s.Artist = first(s.Artist, id3Text(body))
+			s.AlbumArtist = first(s.AlbumArtist, id3Text(body))
 		case "TRCK", "TRK":
 			if s.Track == 0 {
 				s.Track = number(id3Text(body))
@@ -281,6 +299,11 @@ func readID3v2(b []byte, s *Song) {
 			}
 		case "TXXX":
 			readTXXX(body, s)
+		case "COMM", "COM":
+			// NetEase's own app's details of the song, in a comment.
+			if s.NeteaseID == 0 && len(body) > 4 {
+				s.NeteaseID = neteaseKeyID(id3Text(append([]byte{body[0]}, body[4:]...)))
+			}
 		case "APIC":
 			readAPIC(body, s)
 		case "PIC":
@@ -630,10 +653,16 @@ func readVorbisComment(b []byte, s *Song) {
 			s.Artist = first(s.Artist, value)
 		case "ALBUM":
 			s.Album = first(s.Album, value)
-		case "ALBUMARTIST":
-			s.Artist = first(s.Artist, value)
+		case "ALBUMARTIST", "ALBUM ARTIST":
+			s.AlbumArtist = first(s.AlbumArtist, value)
 		case "NETEASE_ID":
 			s.NeteaseID, _ = strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		case "DESCRIPTION", "COMMENT":
+			// NetEase's own app's details of the song (#84). Cloudy's
+			// NETEASE_ID, wherever it comes, wins.
+			if id := neteaseKeyID(value); id > 0 && s.NeteaseID == 0 {
+				s.NeteaseID = id
+			}
 		case "TRACKNUMBER":
 			if s.Track == 0 {
 				s.Track = number(value)
